@@ -1,0 +1,81 @@
+# CodeGenApps (CGA) Documentation (English)
+
+> CodeGenApps (CGA) is a backend platform that generates a complete REST, GraphQL and WebSocket API (with Swagger docs) from a PostgreSQL schema. Behaviour, validation and permissions are declared in database `COMMENT` annotations (`@type`, `@oso`, `@validate`, ...). Changing the schema changes the API.
+
+Key facts for tools and AI agents:
+
+- Core idea: tables + comment annotations = backend specification. The database is the single source of truth.
+- AI tools can operate a project through the cga-mcp MCP server, or read a generated Skill file. See https://revetw.github.io/cga-docs/en/docs/mcp-and-skill.
+- Every page is available as Markdown at https://revetw.github.io/cga-docs/en/llms.mdx/docs/<page-path>/content.md.
+- Full text of all pages: https://revetw.github.io/cga-docs/en/llms-full.txt
+- The generated API of a project is described by its live Swagger (`/swagger`, `doc.json`). Prefer it over this documentation for exact endpoint shapes.
+- This is the English version. The Traditional Chinese version (https://revetw.github.io/cga-docs/docs) is the original; identifiers, endpoints, annotations and code are identical.
+
+## Pages
+
+# CodeGenApps Documentation
+
+
+- **Introduction**
+- [Overview](/en/docs): The mental model and a map of the whole manual, which the rest of the chapters build on.
+- [How it works](/en/docs/architecture): How a schema becomes an API. The database is the single source of truth, and the platform generates REST, GraphQL, WebSocket and Swagger from table structure and COMMENT annotations.
+- [Glossary](/en/docs/glossary): Definitions of terms used throughout the CGA documentation, and a quick reference for annotation tags.
+- [Integration guide for AI and tools](/en/docs/ai-reference): How to let AI assistants and automation tools read this documentation, and how to connect to a CGA project through MCP and Swagger.
+- [MCP and Skill](/en/docs/mcp-and-skill): Help AI tools such as Claude Code and Cursor understand CGA, by operating the platform directly with cga-mcp or by downloading a Skill guide, plus the security boundaries.
+
+- **Fundamentals**
+- Designing tables
+  - [Designing tables](/en/docs/schema-designer): Draw tables and relationships on a canvas with Schema Designer, without writing SQL. This diagram is the single source of every API that follows.
+  - [Column types](/en/docs/schema-designer/field-types): The PostgreSQL types Designer offers, and how they map to the backend and the API.
+  - [Relationships](/en/docs/schema-designer/relationships): Draw relationship lines to create foreign keys, and learn how they become nested expansion in the API.
+  - [Saving, checks and deployment](/en/docs/schema-designer/save-and-checks): Which rules the server validates on save (errors and warnings), how saving differs from deploying, deployment plans for development and production, and plan limits.
+- Annotations
+  - [Annotations](/en/docs/annotations): Control the behavior, validation and security of the API with @ tags in the database COMMENT. Includes the syntax rules and a quick reference of all tags.
+  - [Special columns (@type)](/en/docs/annotations/column-types): Use @type to encrypt a column automatically, fill in a time or user id, and restrict changes to admin.
+  - [Validation and output](/en/docs/annotations/validation-and-output): Validate columns with @validate, rename with @alias, hide columns with @rule=hide, and force list filtering with @default_filter.
+  - [Permissions (@oso and @public_methods)](/en/docs/annotations/permissions): Define roles and attribute-based access control (ABAC) with @oso, and let specific actions skip the token with @public_methods.
+- Generated API
+  - [Generated API](/en/docs/generated-api): One schema produces REST, GraphQL, WebSocket and Swagger. Covers endpoints, response format, authentication, and public and private paths.
+  - [List queries](/en/docs/generated-api/list-queries): A quick reference for the pagination, sorting, filtering, full-text search, aggregation, grouping and relationship expansion parameters of the list API.
+  - [GraphQL and WebSocket](/en/docs/generated-api/graphql-and-websocket): GraphQL and WebSocket interfaces that share permissions with REST: endpoints, operations and message actions.
+- Authentication, roles and 2FA
+  - [Authentication, roles and 2FA](/en/docs/auth): Sign-in, registration, token refresh, the API Key and third-party sign-in flows of the project API.
+  - [Roles and permissions](/en/docs/auth/roles): The default users, roles and user_roles tables, how roles get into the JWT, and how to do owner-scoped access.
+  - [Two-factor authentication (2FA)](/en/docs/auth/two-factor): TOTP two-factor authentication compatible with Google Authenticator: conditions to enable it, endpoints, the sign-in flow and protections.
+
+- **Core capabilities**
+- [Atomic operations and preventing overselling](/en/docs/atomic): Use @type=atomic to add to and subtract from numbers (stock, points) safely under high concurrency. The lower bound is 0, and an insufficient amount returns 409.
+- Workflow engine
+  - [Workflow engine](/en/docs/workflow): Chain APIs into business processes visually: triggers, endpoints and schedules, validation rules, and what you can and cannot do.
+  - [Node reference](/en/docs/workflow/nodes): The 10 node types available in workflows: trigger, API, external request, condition, branch, loop, code, transaction and response.
+  - [Data flow and transactions](/en/docs/workflow/data-and-transactions): The variable interpolation syntax of workflows, how data passes between nodes, and how to get "all succeed or all roll back" with transactionNode.
+- [Advanced API](/en/docs/advanced-api): Vector similarity search, full-text search, custom SQL endpoints with SQL Builder, and webhooks triggered when data changes.
+- [Third-party integrations](/en/docs/integrations): Built-in third-party services (LINE, Telegram, Stripe, ECPay, Twilio, AI models, Google Sheets, file upload and more): how to configure them, and the endpoints generated and how to use them.
+- [Marketplace](/en/docs/marketplace): Database templates and third-party API connectors: how to find them, how to apply or configure them, and what the platform does after you configure them.
+- [Async and performance](/en/docs/async-performance): Redis caching, the asynchronous write worker, schedules and serverless deployment: when to use them, how to turn them on, and the trade-offs.
+
+- **Operations and launch**
+- [Data management](/en/docs/data-management): Browse, filter, edit, import and export data in the console, generate fake data, turn SQL into an API, and use the SQL Console.
+- [File storage](/en/docs/file-storage): Upload and manage files such as product images, get public links and thumbnail URLs, and access them programmatically through the API.
+- [Deploying a frontend website](/en/docs/deploy-frontend): Build a website with an AI tool and cga-mcp and deploy it to Cloudflare (static or SSR): the flow, limits, versions and rollback, and custom domains.
+
+- **Reference**
+- [Errors and status codes](/en/docs/errors): Common HTTP status codes and error messages for the project API, authentication, atomic operations, workflows, deployment and plan limits, with where to look.
+- [Security best practices](/en/docs/security): A pre-launch security checklist: public tables, permission rules, workflow privileges, keys, CORS, JWT and the public files of a website.
+
+- **Project management**
+- Project management
+  - [Projects and environments](/en/docs/project-management): Creating a project, the dev and prod environments, choosing a project, and how project roles map to API identities.
+  - [Members and roles](/en/docs/project-management/members): Invite members to a project, what the four project roles can do, and removing members and leaving a project.
+  - [Project settings](/en/docs/project-management/settings): The Public API Key and CORS, the JWT secret and lifetimes, third-party (OAuth) sign-in settings, and API custom domains.
+  - [Plans and billing](/en/docs/project-management/plans-and-billing): Quotas and feature differences of the Free, Hobby, Pro and Business plans, the limit rules, and payment methods and billing history.
+  - [Monitoring and logs](/en/docs/project-management/monitoring): Usage and API metrics on the Dashboard, the latest request logs (errors only if you like), and the audit log of important operations.
+  - [Backups and restore](/en/docs/project-management/backups): Automatic snapshots, manual backups, downloads and restores of the project database, and the retention rules of each plan.
+
+- **Hands-on**
+- Showcase
+  - [Showcase hands-on](/en/docs/showcase): Combine the earlier features into complete small apps: a small online shop, a multi-user to-do list and a flash sale. Each example says which chapters it uses.
+  - [Showcase A — Small online shop](/en/docs/showcase/ecommerce): The flagship example: atomic stock deduction, checkout transactions, ECPay payments, product images and a frontend, tied into a complete buying flow of atomic operations + workflows + payments.
+  - [Showcase B — Multi-user to-do / expenses](/en/docs/showcase/todo): Use the owner-scoped rules of @oso so each user can see and change only their own data, without writing any permission code.
+  - [Showcase C — Flash sale](/en/docs/showcase/flash-sale): 50 people compete for 20 items at once. Use @type=atomic to prevent overselling, and a workflow transaction to show "roll back everything on failure".
+  - [Appendix: FAQ](/en/docs/showcase/faq): The most common pitfalls when using CGA, things to watch for, and next steps.

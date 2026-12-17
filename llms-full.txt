@@ -1,0 +1,6502 @@
+# CodeGenApps (CGA) Documentation
+
+> CodeGenApps (CGA) is a backend platform that generates a complete REST, GraphQL and WebSocket API (with Swagger docs) from a PostgreSQL schema. Behaviour, validation and permissions are declared in database `COMMENT` annotations (`@type`, `@oso`, `@validate`, ...). Changing the schema changes the API.
+
+Key facts for tools and AI agents:
+
+- Core idea: tables + comment annotations = backend specification. The database is the single source of truth.
+- How it works: a schema designed in the web console is deployed to a PostgreSQL database; a code generator reads the database (columns, types, keys, comments) and produces the project API. See https://revetw.github.io/cga-docs/docs/architecture.
+- AI tools can operate a project through the cga-mcp MCP server, or read a generated Skill file. See https://revetw.github.io/cga-docs/docs/mcp-and-skill.
+- Every page is available as Markdown at https://revetw.github.io/cga-docs/llms.mdx/docs/<page-path>/content.md (for example https://revetw.github.io/cga-docs/llms.mdx/docs/atomic/content.md; the docs home is https://revetw.github.io/cga-docs/llms.mdx/docs/content.md).
+- Full text of all pages: https://revetw.github.io/cga-docs/llms-full.txt
+- The generated API of a project is described by its live Swagger (`/swagger`, `doc.json`). Prefer it over this documentation for exact endpoint shapes.
+- Documentation language: Traditional Chinese (zh-TW). Identifiers, endpoints, annotations and code are in English.
+
+
+# 進階 API 能力
+
+- URL: https://revetw.github.io/cga-docs/docs/advanced-api
+- Summary: 向量相似度搜尋、全文檢索、用 SQL Builder 自訂 SQL 端點，以及資料變動時觸發的 Webhooks。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+除了標準的 CRUD 端點，CGA 還提供幾項進階能力，適用於 AI 應用、報表查詢與系統整合等情境。本頁依序介紹這些能力的設定方式與限制，可依需求直接跳到對應的段落閱讀：
+
+| 能力 | 用途 |
+| --- | --- |
+| [向量相似度搜尋](#向量相似度搜尋) | 支援 AI 應用與檢索增強生成（RAG） |
+| [全文檢索](#全文檢索) | 以 `q` 參數搜尋文字 |
+| [自訂 SQL 端點](#自訂-sql-端點sql-builder) | 以 SQL 定義報表與複雜查詢，不需撰寫後端程式 |
+| [Webhooks](#webhooks) | 資料變動時自動通知外部系統 |
+
+## 向量相似度搜尋 [#向量相似度搜尋]
+
+使用 pgvector，為含 `VECTOR` 欄位的資料表自動生成：
+
+```text
+POST /api/{table}/search/vector
+```
+
+### 設定 [#設定]
+
+在**欄位**註解加上 `@vector_searchable`（沒寫時，只要有 `VECTOR` 欄位就自動啟用，預設使用第一個向量欄位與 `cosine_distance`）：
+
+```sql
+COMMENT ON COLUMN documents.embedding IS '嵌入向量 @vector_searchable="hnsw,cosine_distance"';
+```
+
+| 設定 | 選項 |
+| --- | --- |
+| 索引類型 | `hnsw`（預設）、`ivfflat` |
+| 距離度量 | `cosine_distance`（預設）、`l2_distance`、`inner_product` |
+
+- 每張資料表只支援一個向量搜尋欄位。
+- 欄位型別要指定維度，例如 `VECTOR(1536)`；`vector` 超過 2000 維又建索引會被擋下（見[欄位型別](/docs/schema-designer/field-types)）。
+
+### 請求 [#請求]
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `vector` | 數字陣列 | 必填，要查詢的向量，維度須與欄位一致 |
+| `limit` | 整數 | 選填，回傳筆數，1–100 |
+
+```bash
+curl -X POST http://localhost:8080/api/documents/search/vector \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"vector": [0.12, -0.03, 0.88], "limit": 5}'
+```
+
+結果依相似度排序，仍受[權限](/docs/annotations/permissions)保護。
+
+## 全文檢索 [#全文檢索]
+
+資料表有名為 `search_vector` 的 `TSVECTOR` 欄位時，列表端點自動支援 `q`：
+
+```text
+GET /api/articles?q=search+term
+```
+
+建議為 `search_vector` 建立索引。其他列表參數見[列表查詢](/docs/generated-api/list-queries)。
+
+## 自訂 SQL 端點（SQL Builder） [#自訂-sql-端點sql-builder]
+
+不寫後端程式碼，用一段 SQL 定義一個 API 端點。適合報表與複雜查詢。新增或修改端點後，需要重新產生並部署 API 才會生效。
+
+### 定義 [#定義]
+
+每個端點的設定包含：
+
+| 項目 | 說明 |
+| --- | --- |
+| `path` | 路徑，必須以 `/` 開頭；不可包含空白、引號、反引號、`\`、控制字元或 `..` |
+| `method` | HTTP 方法，依 SQL 語句種類限制（見下表） |
+| SQL | 使用 `:named` 命名參數，例如 `WHERE id = :id` |
+| 請求與回應的 JSON Schema | 參數與回傳結構 |
+
+| SQL 種類 | 允許的方法 |
+| --- | --- |
+| `SELECT` | `GET`、`POST` |
+| `INSERT` | `POST` |
+| `UPDATE` | `PUT` |
+| `DELETE` | `DELETE` |
+
+參數會自動綁定到請求主體（`POST`／`PUT`）或查詢字串（`GET`）。`page`、`pageSize` 一律是選填；文字型參數也接受 JSON 數字。
+
+```bash
+# SQL: SELECT id, account, provider FROM users WHERE id = :id AND account = :account
+curl -X POST http://localhost:8080/api/users/twobind \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"id": 1, "account": "admin@admin.com"}'
+
+# SQL: SELECT id, account FROM users ORDER BY id（分頁由系統自動套用，不要自己寫 OFFSET／LIMIT）
+curl "http://localhost:8080/api/me?page=1&pageSize=10" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### 安全規則 [#安全規則]
+
+儲存時就會用與產生器相同的規則檢查 SQL，不符合會直接回 `400` 並說明原因（`POST /projects/:id/sql-builders/validate` 可以只檢查、不存檔）；產生 API 時會再檢查一次，**任一不合格，該端點就不會產生**，部署結果（MCP 的 `deploy_status`）會回報沒有產生的端點與原因。
+
+<Important title="只允許單一語句，禁止 DDL">
+  SQL 必須是單一語句；禁止 DDL（`CREATE`、`DROP`、`ALTER` 等）、`SELECT ... INTO`，以及危險函式（如 `set_config`、`pg_terminate_backend`、`dblink*`）。`SELECT` 另外禁止會修改資料的 CTE 與 `FOR UPDATE`。
+</Important>
+
+**寫入型 SQL（`INSERT`／`UPDATE`／`DELETE`）有更嚴格的規則**，原則是「不改寫你的 SQL，只檢查有沒有照欄位標記規則寫」：
+
+| 規則 | 說明 |
+| --- | --- |
+| 單一資料表 | 不支援 `WITH`、`UPDATE ... FROM`、`DELETE ... USING`、`INSERT ... SELECT`、多筆 `VALUES`、`ON CONFLICT` |
+| `INSERT` | 必須列出欄位 |
+| `UPDATE`／`DELETE` | 必須有 `WHERE`，且 `WHERE` 至少用一個 `:參數` |
+| `auto_createdtime` | `INSERT` 要寫 `NOW()`；`UPDATE` 不可修改 |
+| `auto_updatedtime` | 要寫 `NOW()` |
+| `auto_set_user_id` | `INSERT` 要寫 `:current_user_id`；`UPDATE` 不可修改 |
+| `encode` | 值只能是 `:參數`，不可用於 `WHERE` |
+| `atomic` | `UPDATE` 只能 `col = col ± :n`，且 `WHERE` 要有 `col >= :n` 或 `col + :n >= 0` |
+| `admin_only` | 寫入只允許 admin；例外：欄位有 [`@owner_can_set`](/docs/annotations/column-types#owner_can_set擁有者可改成特定值) 時，`UPDATE` 以固定字串值寫入清單裡的值、且 `WHERE` 含 `<擁有者欄位> = :current_user_id`，一般會員也能呼叫（只改得到自己的資料，仍需登入） |
+| 需要驗證 | 使用 `:current_user_id`、寫入 `admin_only` 欄位，或 `UPDATE`／`DELETE`，端點都**必須要求 token**，儲存時也會檢查這條規則 |
+| 預設需要登入 | 產生 SQL API 時預設要求 token；改成公開時，介面會提示公開與 `@oso` 的風險 |
+| 限定角色 | 端點可設定「僅限 admin 角色呼叫」（`allowedRoles`，例如 `["admin"]`）；沒設定時，需要登入的端點登入即可呼叫 |
+
+<Important title="@rule=hide 欄位只能寫入，不能讀取">
+  有 `@rule=hide` 欄位的資料表，隱藏欄位的名稱只能出現在 `INSERT` 欄位清單與 `SET` 左邊；不可用 `*`／`t.*`（`count(*)` 除外），也不可整列引用資料表或別名。這是為了避免 `SELECT password_hash FROM users` 或 `RETURNING *` 洩漏密碼雜湊。
+</Important>
+
+### SQL Console 與試跑 [#sql-console-與試跑]
+
+管理者可以在後台用 SQL Console 執行單一的 `SELECT`／`WITH`／`INSERT`／`UPDATE`／`DELETE`，不能執行 DDL。`admin` 角色可讀寫；專案角色是檢視者（viewer）時為唯讀交易，不能異動資料。SQL Console 與 SQL 預覽**不能讀寫隱藏或加密的欄位**（`@rule=hide`、`@type=encode`）：
+
+- 在獨立交易中執行，逾時 30 秒、鎖等待逾時 5 秒；
+- 每次執行都會寫入稽核日誌（含使用者 id 與 SQL）；
+- 支援 `dry_run`：照常執行後回滾，不寫入資料，用來試跑寫入型 SQL。
+
+<Note title="Console 不經過權限層">
+  SQL Console 的資料修改**不經過** `@type=admin_only` 與 `@oso` 的表級權限（寫入後仍會清除 Redis 快取）。這是管理工具，不是給一般使用者的 API。SQL Builder 轉出的 API 則不沿用這些放寬規則。
+</Note>
+
+## Webhooks [#webhooks]
+
+用 `@webhooks` 註解，在資料表的建立（`C`）、更新（`U`）、刪除（`D`）前後，通知外部網址：
+
+```sql
+COMMENT ON TABLE orders IS '訂單 @webhooks={
+  "before": {"C": "https://example.com/hooks/order-before"},
+  "after":  {"C": "https://example.com/hooks/order-created",
+             "U": "https://example.com/hooks/order-updated",
+             "D": "https://example.com/hooks/order-deleted"}
+}';
+```
+
+| 階段 | 送出的內容 |
+| --- | --- |
+| `before` | 請求的 DTO |
+| `after` | 請求的 DTO 與回應的資料模型 |
+
+- Webhook 在 API **回應之前同步送出**（`after` 階段在資料庫交易提交成功之後才送）。原因是雲端的 Lambda 在回應後會被凍結，背景送不出去。所以對方回應太慢會稍微拖慢 API，但整體有上限。
+- 重試：失敗時最多重試，一次投遞共嘗試 3 次，每次逾時 3 秒、整體上限 9 秒。最後仍失敗只會在日誌留下警告，**不會讓你的 API 請求失敗**。
+- 簽章：在企業設定（API Key 分頁）產生 webhook 簽章密鑰後，每次送出會附上標頭 `X-CGA-Signature: t=<unix 秒>,v1=<hex>`，其中 `v1` 是用密鑰對 `"<t>.<請求內容>"` 做 HMAC-SHA256 的結果。接收端用同樣方式計算比對，並檢查 `t` 避免重送攻擊。
+- 去重：每次投遞附上 `X-CGA-Delivery`，重試時值相同，可用來避免重複處理。
+- 目標網址同樣受 SSRF 防護：不能指向內網、私有網段或雲端 metadata。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="沒有生成向量搜尋端點？">
+
+確認資料表有 `VECTOR` 欄位。沒有 `@vector_searchable` 時也會自動啟用，但需要重新部署。
+
+</Accordion>
+<Accordion title="自訂 SQL 端點沒有出現？">
+
+可能是 SQL 或路徑未通過檢查，該端點會被略過。確認是單一語句、方法與語句種類相符、路徑格式正確，且寫入型 SQL 符合欄位標記規則。
+
+</Accordion>
+<Accordion title="Webhook 沒有收到？">
+
+確認網址是公開可連線的位址（不是 `localhost` 或內網），以及 JSON 格式正確。對方回傳非 2xx 或逾時時，會重試（共 3 次）；仍失敗只會留下警告日誌。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [欄位型別](/docs/schema-designer/field-types)
+- [特殊欄位 @type](/docs/annotations/column-types)
+- [列表查詢](/docs/generated-api/list-queries)
+- [第三方服務整合](/docs/integrations)
+
+
+# 給 AI 與工具的整合指引
+
+- URL: https://revetw.github.io/cga-docs/docs/ai-reference
+- Summary: 如何讓 AI 助理與自動化工具讀取這份文件，以及如何用 MCP 與 Swagger 對接 CGA 專案。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+這份文件的設計目標之一，是讓 AI 助理能準確理解 CGA。每個頁面都是獨立、事實導向的內容，並提供多種機器可讀的存取方式。
+
+## 讀取文件 [#讀取文件]
+
+| 方式 | 用途 |
+| --- | --- |
+| `/llms.txt` | 專案摘要加上所有頁面的標題、說明與連結，適合作為入口 |
+| `/llms-full.txt` | 全部頁面的完整 Markdown，適合一次放進脈絡 |
+| `/llms.mdx/docs/{頁面路徑}/content.md` | 單一頁面的 Markdown，例如 `/llms.mdx/docs/atomic/content.md`；文件首頁是 `/llms.mdx/docs/content.md` |
+| 頁面上的「複製 Markdown」 | 手動貼給 AI 助理 |
+| `/sitemap.xml` | 所有頁面清單 |
+
+每份 Markdown 開頭都有 `URL` 與 `Summary`，單獨拿到一頁也能知道來源。
+
+```bash
+# 取得單頁 Markdown
+curl https://<你的文件網域>/llms.mdx/docs/atomic/content.md
+```
+
+<Note title="要讓 AI 操作專案？">
+  這一頁說明 AI 如何讀文件與對接 API。要讓 AI 工具直接設計 schema、部署與發佈網站，見 [MCP 與 Skill](/docs/mcp-and-skill)。
+</Note>
+
+## 對接專案 API [#對接專案-api]
+
+文件說明概念與慣例；某個專案**實際的端點與欄位**以該專案的 live Swagger 為準：
+
+| 項目 | 位置 |
+| --- | --- |
+| Swagger UI | `/swagger/index.html` |
+| OpenAPI JSON | `/swagger/doc.json` |
+| 公開端點 | `/api/public/*`（`@public_methods` 指定的動作，免 token） |
+| 私有端點 | `/api/*`（需 `Authorization: Bearer <token>`） |
+| 免 token 的認證端點 | 帶 `X-API-KEY` 標頭（API Key 是 public key） |
+
+### 使用 MCP 伺服器 [#使用-mcp-伺服器]
+
+CGA 提供 MCP（Model Context Protocol）伺服器（cga-mcp），讓 AI 助理直接操作平台。以 cga-mcp 1.15.0 為例，工具名稱一律是 snake_case（1.14.0 起統一並鎖定，較舊的版本有 `api_listEndpoints` 這類駝峰命名）。
+
+為了讓工具清單保持精簡，**預設只載入「core」工具群組**，其他群組（connectors、domains、files、production、settings、site、sql、team、workflows、backups）要用 `cga_toolsets` 開啟（AI 會依任務自己開）：
+
+| 類別 | 工具 | 用途 |
+| --- | --- | --- |
+| 指引 | `cga_guide`、`cga_rules`、`cga_toolsets` | CGA 的設計規則、註解規則；`cga_toolsets` 開啟或關閉工具群組。AI 開始前應先讀 `cga_guide` |
+| 專案 | `projects_list`、`projects_get`、`projects_create`、`projects_update`、`projects_use`、`projects_delete`、`projects_deploy`、`projects_refresh_spec` | 管理與切換專案、重新部署、重新取得 API 規格 |
+| | `projects_usage`、`projects_cors`、`projects_jwt`、`projects_auth_configs`、`projects_auth_setup`、`projects_auth_remove` | 方案用量、CORS、JWT 時效、社群登入設定（金鑰請使用者到後台填，不在對話中輸入） |
+| | `projects_api_key`、`projects_regenerate_api_key` | 查看或重新產生公開 API Key |
+| Schema | `schema_get`、`schema_validate`、`schema_preview`、`schema_save`、`schema_apply`、`schema_versions`、`schema_restore` | 讀取、驗證、預覽、儲存並套用資料表設計，歷史版本與還原 |
+| | `schema_templates`、`schema_install_template` | 範本；`schema_install_template` 一次裝好完整方案（資料表、部署、工作流程、範例資料） |
+| 部署 | `deploy_start`、`deploy_status`、`deploy_prod_plan`、`deploy_prod_apply` | 部署開發環境；產生並套用正式環境的部署計畫；查看進度 |
+| API | `api_endpoints`、`api_endpoint_schema` | 列出端點、取得單一端點的請求與回應結構 |
+| | `api_call`、`api_login`、`api_test_data`、`api_logs`、`api_canvas_url` | 直接呼叫 API、以測試會員登入、產生測試資料、查看請求與工作流程失敗紀錄、產生設計器的匯入連結 |
+| 工作流程 | `workflows_list`、`workflows_get`、`workflows_create`、`workflows_update`、`workflows_validate`、`workflows_run`、`workflows_copy_to_prod`、`workflows_delete`、`workflows_set_permission` | 工作流程管理、試跑、複製到正式環境；權限模式只能用 `workflows_set_permission` 切換（改成系統權限要使用者確認，公開端點另需額外確認） |
+| 連接器 | `connectors_catalog`、`connectors_list`、`connectors_describe`、`connectors_setup`、`connectors_set_roles`、`connectors_delete` | 連接器目錄與動作的請求格式、設定連結、誰可以直接呼叫、刪除 |
+| SQL | `sql_api_list`、`sql_api_create`、`sql_api_update`、`sql_api_delete`、`sql_api_copy_to_prod` | SQL Builder 的自訂 API |
+| | `sql_preview`、`sql_dry_run`、`sql_exec` | 預覽 `SELECT`、試跑寫入（回滾）、SQL Console（寫入一律先試跑，再用同一句 SQL 確認執行） |
+| 資料與檔案 | `data_export`、`data_import`、`files_list`、`files_upload`、`files_delete`、`files_move` | CSV／JSON 匯入匯出、檔案管理 |
+| 備份 | `backups_list`、`backups_create`、`backups_delete`、`backups_download`、`backups_restore`、`backups_restore_table`、`backups_restore_file`、`backups_file_versions` | 資料庫備份、整個還原、單表還原、檔案還原 |
+| 網站 | `site_deploy`、`site_status`、`site_list`、`site_rollback`、`site_delete`、`site_domains_add`、`site_domains_remove`、`site_domains_status` | 部署與管理網站、網域 |
+| 自訂 API 網域 | `domains_add`、`domains_verify`、`domains_status`、`domains_remove` | 申請憑證、驗證 DNS、連接與移除 API 網域 |
+| 成員 | `members_list`、`members_invite`、`members_remove`、`members_update_role`、`invitations_list`、`invitations_accept`、`invitations_delete` | 成員、角色與邀請 |
+| 認證與支援 | `auth_status`、`auth_login_command`、`auth_logout`、`support_ticket` | 登入狀態、登入指令、登出、建立客服工單 |
+
+實際清單依你安裝的 cga-mcp 版本與已開啟的群組而定，在 AI 工具中查看。見 [MCP 與 Skill](/docs/mcp-and-skill)。
+
+<Tip>
+  建議流程：先 `cga_guide` 讀規則，用 `projects_use` 選定專案，再用 `api_endpoints` 與 `api_endpoint_schema` 探索端點，依端點的請求與回應結構直接用 `fetch` 寫前端的呼叫程式。
+</Tip>
+
+### 生成 API 的慣例 [#生成-api-的慣例]
+
+| 項目 | 慣例 |
+| --- | --- |
+| 回應 | 統一的 envelope 包裝 |
+| 認證 | JWT（`Authorization: Bearer`）與 `X-API-KEY` |
+| 列表參數 | `page`、`pageSize`、`sort`、`filter`、`q`、`expand`、`meta`、`groupBy` |
+| 批次與複合主鍵 | 有專屬路由 |
+| GraphQL | 與 REST 共用權限 |
+
+詳見[自動生成的 API](/docs/generated-api)。
+
+## 給 AI 撰寫者的提醒 [#給-ai-撰寫者的提醒]
+
+如果你是協助撰寫或修改這份文件的 AI 助理，請先讀專案根目錄的 `AGENTS.md`，裡面有頁面結構、用語與驗證規則。
+
+## 相關資源 [#相關資源]
+
+- [運作原理](/docs/architecture)
+- [術語表](/docs/glossary)
+- [自動生成的 API](/docs/generated-api)
+
+
+# 特殊欄位（@type）
+
+- URL: https://revetw.github.io/cga-docs/docs/annotations/column-types
+- Summary: 用 @type 讓欄位自動加密、填入時間或使用者 id，並限制只有 admin 能修改。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+`@type` 標籤用在欄位上，決定資料寫入時平台如何自動處理該欄位的值，例如加密密碼、填入建立時間，或限制只有管理員能修改。本頁依序說明每一種類型的用途與行為；多個 `@type` 可以疊加在同一個欄位上，但 `auto_createdtime` 與 `auto_updatedtime` 只能擇一，`atomic` 也不能與 `admin_only` 以外的類型放在同一欄。
+
+| `@type` | 作用 | 發生時機 |
+| --- | --- | --- |
+| `encode` | 以 bcrypt 加密 | 建立與更新 |
+| `auto_createdtime` | 填入目前時間 | 建立 |
+| `auto_updatedtime` | 填入目前時間 | 只在更新時 |
+| `auto_set_user_id` | 填入目前登入者的 id | 建立 |
+| `admin_only` | 只有 admin 能寫入，其他角色的值被剝除 | 寫入 |
+| `@owner_can_set` | 搭配 `admin_only`：資料擁有者可把欄位改成指定的值 | 更新 |
+| `atomic` | 生成原子增減端點 | 見[原子操作](/docs/atomic) |
+
+<Important title="語法">
+  `@type` 的值不加引號，可以疊加：`@type=encode @type=admin_only`。`auto_createdtime` 與 `auto_updatedtime` 同欄擇一。
+</Important>
+
+## encode：密碼加密 [#encode密碼加密]
+
+```sql
+COMMENT ON COLUMN users.password_hash IS '密碼雜湊 @type=encode @rule=hide';
+```
+
+- 建立或更新時，Service 層會對傳入的明文做 bcrypt 加密後才寫入資料庫。
+- 搭配 [`@rule=hide`](/docs/annotations/validation-and-output)，回應就不會包含這個欄位，避免雜湊外洩。
+- 若想讓前端用 `password` 這個名稱傳值，再加 `@alias=password`。
+
+## auto_createdtime 與 auto_updatedtime：自動時間戳 [#auto_createdtime-與-auto_updatedtime自動時間戳]
+
+```sql
+COMMENT ON COLUMN posts.created_at IS '建立時間 @type=auto_createdtime';
+COMMENT ON COLUMN posts.updated_at IS '更新時間 @type=auto_updatedtime';
+```
+
+- `auto_createdtime`：建立時設為目前時間。這是靠資料庫的預設值填入，所以欄位要設預設值 `CURRENT_TIMESTAMP`（或 `now()`），沒設的話儲存時會出現 `AUTO_CREATED_NO_DEFAULT` 警告，新增的資料時間會是空的。
+- `auto_updatedtime`：只在**更新**時設為目前時間（建立時不會填值，需要建立時的值請另外設定欄位預設值，例如 `DEFAULT now()`）。
+- 標了 `auto_createdtime`、`auto_updatedtime` 的欄位，以及自動遞增的 id，會自動從建立／更新的 REST 請求 Input 中排除，即使資料庫是 `NOT NULL`，客戶端也不必提供。GraphQL 另外會依欄位名稱（`created_at`、`updated_at`、`create_time`、`update_time`）排除。
+
+## auto_set_user_id：自動綁定目前使用者 [#auto_set_user_id自動綁定目前使用者]
+
+```sql
+COMMENT ON COLUMN posts.user_id IS '作者 @type=auto_set_user_id';
+```
+
+- 建立資料時，伺服器從 JWT 取出登入者的 id 填入這個欄位。
+- 一般使用者**無法指定或竄改**這個欄位：就算請求裡帶了值，也會被改成登入者自己的 id，防止冒用他人身分建立資料。
+- admin 新增資料時可以明確指定這個欄位的值（例如替會員建立資料）；沒帶時填 admin 自己的 id。
+- 這是做出「每個人只看得到自己的資料」的基礎，搭配 [`@oso`](/docs/annotations/permissions) 的 `user_id = actor.id` 條件。
+- WebSocket 也一樣：連線建立時解析的身分會帶入後續每個動作。
+
+## admin_only：只有 admin 能寫 [#admin_only只有-admin-能寫]
+
+```sql
+COMMENT ON COLUMN users.is_active IS '是否啟用 @type=admin_only';
+```
+
+- **非 `admin`** 角色（或沒有有效 token）透過建立、更新、`PATCH` 或批次寫入夾帶這個欄位時，伺服器會**靜默剝除**該欄位的值：其餘欄位照常寫入，**不會回 `403`**。
+- `admin` 寫入時，欄位值正常生效。
+- REST、GraphQL、WebSocket 的一般 CRUD 都適用。
+- 用來防止 mass assignment：使用者無法在請求中夾帶 `is_active`、`is_pinned` 這類只該由管理員改的欄位。
+- 可與其他 `@type` 疊加，例如 `@type=encode @type=admin_only`；非 admin 的值先被剝除，自然不會進入加密流程。
+
+<Note title="範例">
+  使用者可以改自己的暱稱，但就算在請求裡帶了 `"is_active": true`，也不會改變 `is_active`。
+</Note>
+
+## owner_can_set：擁有者可改成特定值 [#owner_can_set擁有者可改成特定值]
+
+`admin_only` 欄位有時需要讓資料擁有者做「特定的改變」，例如會員可以取消自己的預約（`status` 改成 `cancelled`），但不能自己改成「已確認」。在同一欄位加上 `@owner_can_set="值1,值2"`：
+
+```sql
+COMMENT ON COLUMN bookings.user_id IS '預約的會員 @type=auto_set_user_id';
+COMMENT ON COLUMN bookings.status  IS '狀態 @type=admin_only @owner_can_set="cancelled"';
+```
+
+- 使用條件：只能和 `@type=admin_only` 一起使用；資料表必須有 `@type=auto_set_user_id` 欄位（用來判斷誰是擁有者）；值只能用英數與 `_ . : -`。不符合時，儲存 schema 會被擋下（錯誤代碼 `OWNER_CAN_SET_INVALID`）。
+- 更新時（`PUT`／`PATCH`、批次修改 `PUT /{table}/batch`、GraphQL update）：資料擁有者把欄位改成清單裡的值 → 放行；改成其他值，或修改別人的資料 → **`403`**，整個請求都不寫入。該端點必須要求登入。
+- 建立時不放行：照舊忽略這個欄位，使用欄位預設值。
+- SQL Builder：`UPDATE` 以固定字串值寫入清單裡的值，且 `WHERE` 含 `<擁有者欄位> = :current_user_id` 時，不再限 admin（仍需登入）。例如 `UPDATE bookings SET status = 'cancelled' WHERE id = :id AND user_id = :current_user_id`。
+- **不支援複合主鍵的資料表**：目前只有 admin 能寫入這類表。
+- 沒有 `@owner_can_set` 的 `admin_only` 欄位，行為不變（非 admin 的值被靜默剝除）。
+
+## atomic：原子增減 [#atomic原子增減]
+
+`@type=atomic` 標在 `INT`／`BIGINT` 欄位，會自動生成 `POST /api/{table}/{id}/{column}/adjust` 端點，用於高併發的庫存、點數加扣。詳見[原子操作與防超賣](/docs/atomic)。
+
+## 範例：users 資料表 [#範例users-資料表]
+
+```sql
+COMMENT ON COLUMN users.password_hash IS '密碼雜湊 @type=encode @alias=password @rule=hide';
+COMMENT ON COLUMN users.is_active     IS '是否啟用 @type=admin_only';
+COMMENT ON COLUMN users.created_at    IS '資料建立時間 @type=auto_createdtime';
+COMMENT ON COLUMN users.updated_at    IS '資料更新時間 @type=auto_updatedtime';
+```
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="我送出了欄位值，但資料庫沒有變？">
+
+檢查該欄位是否標了 `auto_set_user_id`、`admin_only` 或自動時間戳。這些欄位不接受（或只接受 admin 的）客戶端值，由伺服器決定。
+
+</Accordion>
+<Accordion title="密碼沒有被加密？">
+
+確認 `@type=encode` 寫在欄位的註解（`COMMENT ON COLUMN`），而不是資料表註解，並確認寫入是透過 API（Service 層才會加密）；直接用 SQL 寫入資料庫不會觸發。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [註解系統總覽](/docs/annotations)
+- [驗證與輸出](/docs/annotations/validation-and-output)
+- [權限 @oso](/docs/annotations/permissions)
+- [認證、角色與 2FA](/docs/auth)
+
+
+# 註解系統
+
+- URL: https://revetw.github.io/cga-docs/docs/annotations
+- Summary: 用資料庫 COMMENT 中的 @ 標籤控制 API 的行為、驗證與安全；包含語法規則與全部標籤的速查表。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+註解系統是 CGA 表達規則的方式：欄位的行為、輸入驗證與存取權限，都寫在資料庫的 `COMMENT` 中，而不是寫成程式碼。你在資料表或欄位的註解加上以 `@` 開頭的標籤，重新部署後，產生的 API 就會依標籤調整行為。本頁先介紹語法與標籤總覽，各類標籤的細節則分散在後續的子頁面。
+
+```sql
+COMMENT ON COLUMN users.password_hash IS '密碼雜湊 @type=encode @alias=password @rule=hide';
+```
+
+這一行的效果：
+
+- 寫入時自動以 bcrypt 加密（`@type=encode`）；
+- API 的 JSON 欄位名稱是 `password`，而不是 `password_hash`（`@alias=password`）；
+- 所有回應都不會包含這個欄位（`@rule=hide`）。
+
+<Note title="不一定要手寫標籤">
+  Schema 設計器 的欄位編輯器把這些標籤做成下拉選單與核取方塊，權限也有專屬的編輯器；直接撰寫 SQL 則得到相同的結果，兩種方式可以依個人習慣選擇。
+</Note>
+
+## 運作方式 [#運作方式]
+
+1. 你在資料表（`COMMENT ON TABLE`）或欄位（`COMMENT ON COLUMN`）寫入註解。
+2. 部署時，產生器讀取註解並解析標籤（見[運作原理](/docs/architecture)）。
+3. 產生器依標籤調整 DTO、Service、Handler、路由與權限規則。
+
+註解中可以同時有一般說明文字與多個標籤，標籤之間用空白分隔，說明文字會成為 Swagger 的描述。
+
+## 語法規則 [#語法規則]
+
+<Important title="撰寫標籤時的注意事項">
+  - `@type` 的值不加引號，而且可以疊加，例如 `@type=encode @type=admin_only`。
+  - `auto_createdtime` 與 `auto_updatedtime` 的語意互相衝突，同一個欄位只能擇一使用。
+  - `@oso` 的值是一段 JSON（`{"rules":[...]}`），必須是合法的 JSON。若格式錯誤或括號不成對，平台不會中斷處理，而是退回「只有 admin 能存取」的安全預設。只有「大括號成對、但內容不是合法 JSON」時，儲存才會以 `ANNOTATION_INVALID` 警告提醒你；缺少 `=` 或 `{`、大括號沒閉合時沒有儲存時警告，只會在執行時變成只有 admin 能存取。
+  - `@rule`、`@alias`、`@validate` 同時接受有引號與無引號的寫法；`@type` 只接受無引號的寫法，`@type="encode"` 不會生效。
+</Important>
+
+| 標籤 | 值的寫法 | 範例 |
+| --- | --- | --- |
+| `@type` | 不加引號，可疊加 | `@type=encode` |
+| `@rule` | 單一值 | `@rule=hide` |
+| `@alias` | 別名 | `@alias=fullName` |
+| `@validate` | 雙引號包住規則 | `@validate="required,email"` |
+| `@default_filter` | 雙引號：`運算子,值` | `@default_filter="eq,true"` |
+| `@public_methods` | JSON 陣列 | `@public_methods=["GET"]` |
+| `@oso` | JSON 物件 | `@oso={"rules":[...]}` |
+| `@webhooks` | JSON 物件 | `@webhooks={"after":{"C":"https://..."}}` |
+| `@vector_searchable` | 雙引號：`索引類型,距離度量` | `@vector_searchable="hnsw,cosine_distance"` |
+
+## 標籤速查 [#標籤速查]
+
+| 標籤 | 套用位置 | 作用 | 詳見 |
+| --- | --- | --- | --- |
+| `@type=encode` | 欄位 | 寫入時 bcrypt 加密 | [特殊欄位](/docs/annotations/column-types) |
+| `@type=auto_createdtime` | 欄位 | 建立時自動填入時間 | [特殊欄位](/docs/annotations/column-types) |
+| `@type=auto_updatedtime` | 欄位 | 建立與更新時自動填入時間 | [特殊欄位](/docs/annotations/column-types) |
+| `@type=auto_set_user_id` | 欄位 | 建立時自動填入目前登入者的 id | [特殊欄位](/docs/annotations/column-types) |
+| `@type=admin_only` | 欄位 | 只有 admin 能寫入，其他角色的值被靜默剝除 | [特殊欄位](/docs/annotations/column-types) |
+| `@owner_can_set` | 欄位 | 搭配 `admin_only`：資料擁有者可把欄位改成指定的值 | [特殊欄位](/docs/annotations/column-types) |
+| `@type=atomic` | 欄位 | 生成原子增減端點 | [原子操作](/docs/atomic) |
+| `@validate` | 欄位 | 欄位驗證 | [驗證與輸出](/docs/annotations/validation-and-output) |
+| `@alias` | 欄位 | API 的 JSON 欄位改名 | [驗證與輸出](/docs/annotations/validation-and-output) |
+| `@rule=hide` | 欄位 | 回應中隱藏 | [驗證與輸出](/docs/annotations/validation-and-output) |
+| `@default_filter` | 欄位 | 列表強制過濾 | [驗證與輸出](/docs/annotations/validation-and-output) |
+| `@oso` | 資料表 | 權限規則（ABAC） | [權限](/docs/annotations/permissions) |
+| `@public_methods` | 資料表 | 指定動作免 token | [權限](/docs/annotations/permissions) |
+| `@webhooks` | 資料表 | 資料變動時觸發 webhook | [進階 API 能力](/docs/advanced-api) |
+| `@vector_searchable` | 欄位 | 向量相似度搜尋 | [進階 API 能力](/docs/advanced-api) |
+
+## 使用方法 [#使用方法]
+
+在 Schema 設計器：
+
+<Steps>
+<Step>展開要設定的欄位，在「註解」區選擇標籤（或直接輸入文字）。</Step>
+<Step>資料表層級的標籤（`@oso`、`@public_methods`、`@webhooks`）在資料表資訊或權限編輯器設定。</Step>
+<Step>儲存，再按「部署」套用。</Step>
+</Steps>
+
+欄位的註解在「資料表」分頁展開該欄位後的「註解」區設定；資料表層級的權限（`@oso`）在資料表資訊的權限編輯器設定。
+
+## 相關資源 [#相關資源]
+
+- [特殊欄位 @type](/docs/annotations/column-types)
+- [驗證與輸出](/docs/annotations/validation-and-output)
+- [權限 @oso](/docs/annotations/permissions)
+- [設計資料表](/docs/schema-designer)
+
+
+# 權限（@oso 與 @public_methods）
+
+- URL: https://revetw.github.io/cga-docs/docs/annotations/permissions
+- Summary: 用 @oso 定義角色與屬性式存取控制（ABAC），並用 @public_methods 讓特定動作免 token。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+權限決定誰可以對哪些資料做什麼事。CGA 以 [Oso](https://www.osohq.com/) 實作屬性式存取控制（ABAC），規則直接寫在資料表的 `@oso` 註解中，可以細到單筆記錄的層級，並由 REST、GraphQL 與 WebSocket 共用同一套規則。這是設計資料表時最需要仔細確認的部分，建議搭配[安全最佳實務](/docs/security)一起閱讀。
+
+<Important title="沒有 @oso 的資料表是公開的">
+  資料表註解**沒有** `@oso` 標籤時，該表所有端點都註冊在 `/api/public/` 下，**不需要登入**。
+  只要加上 `@oso`，所有端點預設變成私有，需要 JWT。請確認每一張需要保護的表都有 `@oso`。
+</Important>
+
+## 規則結構 [#規則結構]
+
+`@oso` 的值是 `{"rules":[ ... ]}`，每條規則有三個欄位：
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `actor` | 字串 | 規則適用的角色，例如 `admin`、`user`、`viewer` |
+| `actions` | 字串陣列 | 允許的操作：`create`、`read`、`update`、`delete`，`"*"` 表示全部 |
+| `condition` | 物件或 `null` | 規則生效的條件；`null` 表示無條件 |
+
+`condition` 的結構：
+
+| 欄位 | 說明 |
+| --- | --- |
+| `field` | 要比較的**資源**欄位，例如 `user_id` |
+| `operator` | 比較運算子，目前支援 `eq` |
+| `target` | 要比較的**操作者**屬性，目前支援 `actor.id` |
+
+### 完整範例 [#完整範例]
+
+```sql
+COMMENT ON TABLE posts IS '文章 @oso={"rules":[
+  {"actor":"admin","actions":["*"],"condition":null},
+  {"actor":"user","actions":["create"],"condition":null},
+  {"actor":"user","actions":["update","delete"],
+    "condition":{"field":"user_id","operator":"eq","target":"actor.id"}},
+  {"actor":"viewer","actions":["read"],"condition":null}
+]}';
+```
+
+| 角色 | 效果 |
+| --- | --- |
+| `admin` | 所有操作 |
+| `user` | 可以建立文章；只能修改或刪除 `user_id` 等於自己 id 的文章 |
+| `viewer` | 只能讀取 |
+
+### 條件只支援一種 [#條件只支援一種]
+
+`condition` 目前只支援「**本表的欄位 `eq` `actor.id`**」，也就是「只能存取自己的資料」：
+
+| 欄位 | 必須是 |
+| --- | --- |
+| `field` | 這張表的欄位名稱 |
+| `operator` | `eq` |
+| `target` | `actor.id` |
+
+<Important title="不支援的條件會被拒絕">
+  條件欄位不存在、運算子不是 `eq` 或目標不是 `actor.id` 時，儲存會得到 `OSO_CONDITION_UNSUPPORTED` 錯誤而**不會儲存**；產生程式碼時，不完整或不支援的條件，該條規則會被**丟棄**（等於不授權），而不是放行，避免列表回傳整張表；如果所有規則都被丟棄，該表退回「只有 `admin` 可讀寫」（仍需登入，不會變成公開）。
+</Important>
+
+### 帶條件的 create [#帶條件的-create]
+
+<Important title="帶 condition 的 create 要搭配 auto_set_user_id">
+  帶 `condition` 的規則中，`create` 只有在 `condition.field` 欄位標了 [`@type=auto_set_user_id`](/docs/annotations/column-types) 時才會生效（建立時由 JWT 填入，一定是自己）。否則建立時一律 `403`，儲存時也會出現 `OSO_CONDITIONAL_CREATE` 警告。解法：把該欄位標成 `auto_set_user_id`，或另寫一條 `condition` 為 `null` 的 `create` 規則。
+</Important>
+
+### owner-scoped：只看自己的資料 [#owner-scoped只看自己的資料]
+
+當規則帶有 `condition`（例如 `user_id eq actor.id`），列表查詢 `GET /api/posts` 會**自動**為該角色加上 `WHERE user_id = <自己的 id>`。使用者看不到別人的資料，也不需要前端額外過濾。
+
+搭配 [`@type=auto_set_user_id`](/docs/annotations/column-types) 讓建立時自動填入 `user_id`，就完成「每人只管自己的資料」。
+
+<Note title="容錯：失敗即關閉">
+  `@oso` 的 JSON 格式錯誤（無法解析、括號不成對、缺少 `=`）時，CGA 不會放行，而是套用「只有 `admin` 可讀寫」的預設規則。如果某張表突然只有 admin 能存取，先檢查註解的 JSON。
+</Note>
+
+## 角色從哪裡來 [#角色從哪裡來]
+
+登入時，系統從 `roles` 與 `user_roles` 資料表查出使用者的角色，放進 JWT 的 `roles`。預設 schema 內建的角色：
+
+| id | name | 說明 |
+| --- | --- | --- |
+| 1 | `admin` | 超級管理員，擁有所有權限 |
+| 2 | `editor` | 可以看、編輯 |
+| 3 | `viewer` | 只能看 |
+| 4 | `user` | 一般使用者，可讀寫自己的資料 |
+| 5 | `manager` | 商品管理員，可讀寫商品資料 |
+
+新註冊的使用者預設獲得 `user`（id 4）角色。詳見[認證與角色](/docs/auth)。
+
+## 公開與私有 API [#公開與私有-api]
+
+存取控制分兩個層級：
+
+| 層級 | 規則 |
+| --- | --- |
+| 全表 | 有 `@oso` → 全部端點私有（需 JWT）。沒有 `@oso` → 全部端點在 `/api/public/` 下，免認證 |
+| 動作 | `@public_methods` 讓表中**指定的動作**公開 |
+
+### @public_methods：混合模式 [#public_methods混合模式]
+
+資料表有 `@oso`（私有），但想放寬特定動作時使用。被列出的方法會分流到 `/api/public/` 並免 token，其餘動作仍受 Oso 保護，Swagger 也會自動隱藏這些端點的鎖頭。
+
+```sql
+-- 任何人可讀取，只有 admin 能改
+COMMENT ON TABLE dropdown_options IS '選單選項
+  @oso={"rules":[{"actor":"admin","actions":["*"]}]}
+  @public_methods=["GET"]';
+```
+
+適用情境：公開表單需要讀取下拉選單選項，但只有管理員能修改選項。
+
+## 哪些入口會檢查 @oso [#哪些入口會檢查-oso]
+
+| 入口 | 是否檢查 `@oso` |
+| --- | --- |
+| REST（`/api/...`） | 是 |
+| GraphQL | 是 |
+| WebSocket | 是 |
+| 工作流的 `apiNode` | 看工作流的**權限模式**：呼叫者權限**會**檢查，系統權限**不會**，見[工作流的權限模型](/docs/workflow#工作流的權限模型) |
+| SQL Console | **否**（管理者工具；檢視者只能唯讀） |
+
+## 巢狀展開也受保護 [#巢狀展開也受保護]
+
+`?expand=` 展開的關聯物件，與 GraphQL 的巢狀查詢，每個子物件都會再經過 Oso 檢查。呼叫者無權讀取的子物件會被過濾成 `null`，資料不會因為展開而外洩。
+
+## 範例 [#範例]
+
+### 多人待辦：每人只看自己的 [#多人待辦每人只看自己的]
+
+```sql
+CREATE TABLE todos (
+  id        INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  user_id   INTEGER NOT NULL,
+  title     VARCHAR(200) NOT NULL,
+  done      BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+COMMENT ON TABLE todos IS '待辦 @oso={"rules":[
+  {"actor":"admin","actions":["*"],"condition":null},
+  {"actor":"user","actions":["create"],"condition":null},
+  {"actor":"user","actions":["read","update","delete"],
+    "condition":{"field":"user_id","operator":"eq","target":"actor.id"}}
+]}';
+COMMENT ON COLUMN todos.user_id IS '擁有者 @type=auto_set_user_id';
+```
+
+`user` 角色建立待辦時不用傳 `user_id`；列表只會回傳自己的待辦，修改別人的會被拒絕。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="整張表只有 admin 能存取？">
+
+多半是 `@oso` 的 JSON 解析失敗而套用了預設規則。用 JSON 驗證工具檢查，並確認 `=` 後面緊接 `{`。
+
+</Accordion>
+<Accordion title="不用登入就能讀到資料？">
+
+該表可能沒有 `@oso`（全表公開），或有 `@public_methods` 放行了該動作。
+
+</Accordion>
+<Accordion title="user 看得到別人的資料？">
+
+確認 `user` 的 `read` 規則帶有 `condition`（`user_id eq actor.id`），而不是 `condition: null`。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [註解系統總覽](/docs/annotations)
+- [特殊欄位 @type](/docs/annotations/column-types)
+- [認證、角色與 2FA](/docs/auth)
+- [自動生成的 API](/docs/generated-api)
+
+
+# 驗證與輸出
+
+- URL: https://revetw.github.io/cga-docs/docs/annotations/validation-and-output
+- Summary: 用 @validate 驗證欄位、@alias 改名、@rule=hide 隱藏欄位，以及 @default_filter 強制列表過濾。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁介紹四個與輸入驗證和輸出格式相關的標籤：驗證請求內容、替欄位取別名、隱藏欄位，以及為列表查詢加上固定的過濾條件。
+
+| 標籤 | 作用 |
+| --- | --- |
+| `@validate` | 為請求欄位加驗證規則 |
+| `@alias` | API 的 JSON 欄位使用別名 |
+| `@rule=hide` | 回應中隱藏欄位 |
+| `@default_filter` | 列表 API 強制加上不可覆蓋的過濾條件 |
+
+## @validate：欄位驗證 [#validate欄位驗證]
+
+驗證由 [go-playground/validator](https://github.com/go-playground/validator) 執行，規則以逗號串接。Designer 的欄位編輯器依欄位型別只顯示適用的規則。
+
+```sql
+COMMENT ON COLUMN users.account IS '帳號 @validate="required,email|e164"';
+COMMENT ON COLUMN products.name  IS '名稱 @validate="required,min=2,max=100"';
+COMMENT ON COLUMN products.price IS '價格 @validate="gte=0"';
+```
+
+驗證失敗時，API 回 `400`。驗證同樣用在 REST 與 WebSocket 的請求。`@validate`、`@alias`、`@rule` 同時支援有引號與無引號的寫法。
+
+### 可用規則（24 條） [#可用規則24-條]
+
+| 分類 | 規則 | 說明 | 範例 |
+| --- | --- | --- | --- |
+| 通用 | `required` | 必填，不能是零值（空字串、0、false） | `required` |
+| | `omitempty` | 值為空時跳過後續驗證 | `omitempty` |
+| 字串 | `min=` | 長度至少 | `min=5` |
+| | `max=` | 長度至多 | `max=255` |
+| | `len=` | 固定長度 | `len=10` |
+| | `alpha` | 只含英文字母 | `alpha` |
+| | `alphanum` | 只含英文字母與數字 | `alphanum` |
+| | `lowercase` | 必須全小寫 | `lowercase` |
+| | `uppercase` | 必須全大寫 | `uppercase` |
+| 數字 | `numeric` | 必須是數字 | `numeric` |
+| | `gt=` | 大於 | `gt=0` |
+| | `gte=` | 大於等於 | `gte=0` |
+| | `lt=` | 小於 | `lt=100` |
+| | `lte=` | 小於等於 | `lte=100` |
+| 網路 | `email` | Email 格式 | `email` |
+| | `url` | URL 格式 | `url` |
+| | `ip` | IPv4 或 IPv6 | `ip` |
+| | `ipv4` | IPv4 | `ipv4` |
+| | `ipv6` | IPv6 | `ipv6` |
+| 格式 | `uuid` | UUID 格式 | `uuid` |
+| | `json` | 合法的 JSON 字串 | `json` |
+| | `base64` | Base64 字串 | `base64` |
+| | `datetime=` | 符合指定時間格式 | `datetime=2006-01-02` |
+| 其他 | `oneof=` | 必須是列出的值之一（空白分隔） | `oneof=red green blue` |
+
+<Tip>
+  用 `|` 表示「或」，例如 `email|e164` 代表 Email 或國際電話格式。
+</Tip>
+
+## @alias：改 JSON 欄位名稱 [#alias改-json-欄位名稱]
+
+```sql
+COMMENT ON COLUMN users.full_name IS '姓名 @alias=fullName';
+```
+
+API 的請求與回應都使用 `fullName`，資料庫欄位仍是 `full_name`。
+
+## @rule=hide：隱藏欄位 [#rulehide隱藏欄位]
+
+```sql
+COMMENT ON COLUMN users.password_hash IS '密碼雜湊 @rule=hide';
+```
+
+- 欄位**不會出現在任何 API 回應**。
+- 常與 `@type=encode` 搭配保護密碼，也用於 `totp_secret` 這類內部欄位。
+
+## @default_filter：強制過濾列表 [#default_filter強制過濾列表]
+
+```sql
+COMMENT ON COLUMN posts.is_published IS '是否公開 @default_filter="eq,true"';
+```
+
+列表 API 會**永遠**加上這個條件，使用者的 `filter` 參數無法覆蓋它。適合用來隱藏已軟刪除或未公開的資料。
+
+| 運算子 | 說明 | 範例 |
+| --- | --- | --- |
+| `eq` `neq` | 等於、不等於 | `@default_filter="eq,true"` |
+| `gt` `gte` `lt` `lte` | 大小比較 | `@default_filter="gte,0"` |
+| `like` | 模糊比對 | `@default_filter="like,draft"` |
+| `in` | 包含於（值以逗號分隔） | `@default_filter="in,1,2,3"` |
+
+<Note>
+  格式必須是 `運算子,值` 兩段，缺少值會被忽略。預設過濾條件會顯示在 Swagger 的列表端點說明中。
+</Note>
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="@validate 沒有生效？">
+
+確認規則寫在欄位註解、雙引號成對，且已重新產生程式碼。規則依欄位型別套用，例如 `min=` 用在字串長度、數值欄位請用 `gte=`。
+
+</Accordion>
+<Accordion title="前端還是拿到被隱藏的欄位？">
+
+`@rule=hide` 只影響 API 回應。若前端是直接讀快取或其他來源，請確認是否已重新產生並部署最新的 API。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [註解系統總覽](/docs/annotations)
+- [特殊欄位](/docs/annotations/column-types)
+- [列表查詢](/docs/generated-api/list-queries)
+
+
+# 運作原理
+
+- URL: https://revetw.github.io/cga-docs/docs/architecture
+- Summary: schema 如何變成 API：資料庫是唯一的真實來源，平台從資料表結構與 COMMENT 註解產生 REST、GraphQL、WebSocket 與 Swagger。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁說明 CGA 如何把一份資料庫結構變成可呼叫的 API，以及各個元件之間的分工。閱讀後你會知道修改資料表或註解之後，平台實際做了哪些事，這對排查部署與權限問題特別有幫助。
+
+CGA 由三個部分協作：
+
+| 部分 | 做什麼 |
+| --- | --- |
+| 後台主控台 | 你操作的介面：Schema 設計器、資料維護、工作流、檔案儲存、網站、MCP 與 Skill |
+| 平台服務 | 帳號、專案與成員、設計驗證、部署、方案與帳單 |
+| 程式碼產生器 | 讀取你的 PostgreSQL 結構，產生專案專屬的 API |
+
+<Note title="平台服務與專案 API 是兩個不同的後端">
+  平台服務負責 CGA 主控台本身的運作；專案 API 則是由程式碼產生器依你的資料表產生，也就是你的應用程式實際呼叫的對象。兩者的網域、認證與權限互不相通，閱讀本手冊時請留意區分。
+</Note>
+
+## 從 schema 到 API [#從-schema-到-api]
+
+<Mermaid
+  chart={`flowchart LR
+  A[Schema 設計器<br/>畫表·關聯·註解] --> B[(PostgreSQL<br/>結構 + COMMENT)]
+  B --> C[解析<br/>欄位·型別·主鍵·外鍵·註解]
+  C --> D[轉換<br/>決定型別與必填欄位]
+  D --> E[套用範本<br/>產生程式碼]
+  E --> F[專案 API<br/>REST·GraphQL·WS·Swagger]`}
+/>
+
+1. **設計**：在 Schema 設計器 畫資料表、關聯，並以欄位或資料表的 `COMMENT` 寫入註解。儲存時平台驗證[設計規則](/docs/schema-designer)並算出與上一版的差異；按「部署」才會套用到資料庫（見[儲存、檢查與部署](/docs/schema-designer/save-and-checks)）。
+2. **解析**：產生器查詢 PostgreSQL 的欄位、型別、主鍵、唯一約束、外鍵與 `COMMENT`，並解析 `@validate`、`@alias`、`@rule`、`@oso`、`@vector_searchable` 等[註解](/docs/annotations)。
+3. **轉換**：把資料表結構轉成產生用的模型，例如決定欄位的型別、哪些欄位在建立時選填。
+4. **產生**：套用範本，輸出 `Repository → Service → Handler` 分層的專案 API。
+
+### 設計原則 [#設計原則]
+
+下列三個原則解釋了 CGA 為什麼這樣設計，也有助於預測平台的行為。
+
+| 原則 | 說明 |
+| --- | --- |
+| 資料庫即真實來源 | 行為、驗證、權限都定義在 `COMMENT`；修改註解，API 隨之更新 |
+| 約定優於配置 | 被處理的資料表必須有主鍵；重複性工作由產生器處理 |
+| 一份規格，多種協定 | REST、GraphQL、WebSocket 共用同一套資料規則與權限 |
+
+## 一個專案的組成 [#一個專案的組成]
+
+- **專案（Project）**：多租戶系統的核心資源，擁有成員、設定與獨立的安全金鑰。
+- **環境**：`dev` 與 `prod` 的基礎設施分開管理。
+- **安全**：每個專案有自己的 API Key、JWT 密鑰與 refresh 密鑰及時效，彼此隔離。
+- **子網域前綴**：建立專案時自動產生唯一的 8 碼字串，用於專案網址。
+
+## 相關資源 [#相關資源]
+
+- [設計資料表](/docs/schema-designer)
+- [註解系統](/docs/annotations)
+- [自動生成的 API](/docs/generated-api)
+- [術語表](/docs/glossary)
+
+
+# 非同步與效能
+
+- URL: https://revetw.github.io/cga-docs/docs/async-performance
+- Summary: Redis 快取、非同步寫入 Worker、排程與 Serverless 部署：何時用、怎麼開、有什麼取捨。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+當專案的流量或資料量成長，單靠預設的設定可能不足以應付。本頁介紹 CGA 在效能與擴展性上提供的幾項機制，說明各自解決的問題、開啟方式與使用時的注意事項。這些都屬於平台層的設定，不會改變你的資料表結構與註解。
+
+| 能力 | 解決什麼 | 開啟方式 |
+| --- | --- | --- |
+| Redis 快取 | 重複讀取拖慢資料庫 | `scaffold gencode --redis` |
+| 非同步寫入 Worker | 大量寫入壓垮資料庫 | `--redis --queue-provider=redis\|sqs` |
+| 排程 | 定時執行流程 | 建立[工作流](/docs/workflow)時設定 Cron |
+| Serverless 部署 | 避免閒置時仍須負擔運算費用 | 雲端部署的預設形態 |
+
+這些是**平台層**的設定，不改變你的 schema 與註解。
+
+## Redis 快取 [#redis-快取]
+
+使用 `--redis` 時啟用**雙層快取**：
+
+| 層 | 內容 |
+| --- | --- |
+| 模型快取 | Repository 層的 `GetByID`／`GetByPK`、`ListByIDs`／`ListByPKs` 等高頻讀取（單一與複合主鍵都支援），以 `CachedRepository` 包裝 |
+| 回應快取 | 列表 API 以**完整請求網址**（含所有查詢參數）為鍵，快取 **15 秒**（鍵帶有資料版本，每次寫入成功後立即失效） |
+
+- 寫入（含批次與非同步 Worker 的寫入）成功後，會自動清除對應的快取鍵。
+- GraphQL 的 Dataloader 與快取整合，巢狀查詢優先從 Redis 取。
+- 回應快取用於防止短時間內相同查詢（分頁、排序、過濾）反覆打到資料庫。
+- Redis 有**斷路器**：執行中 Redis 沒有回應時，API 會暫時略過快取、直接讀資料庫，不會讓每個請求都卡在等 Redis。
+
+<Note title="列表有 15 秒的短時快取">
+  列表回應有 15 秒的短時快取，但每次寫入成功後會立即失效，所以寫完馬上查列表、查單筆都會讀到新資料。
+</Note>
+
+<Important title="有 @rule=hide 欄位的資料表不使用模型快取">
+  模型快取以 JSON 序列化，`@rule=hide` 欄位不會被存進 Redis。如果仍使用模型快取，更新流程「先讀（命中快取、隱藏欄位為空）再整筆寫回」會把隱藏欄位清空，例如 admin 更新使用者時清掉 `password_hash`。因此這類資料表（如 `users`）會**直接讀資料庫**，不走模型快取。
+</Important>
+
+## 非同步寫入 Worker [#非同步寫入-worker]
+
+大量寫入時，API 把寫入操作推進佇列，由獨立的 Worker 批次寫入資料庫，平滑尖峰。
+
+### 開啟 [#開啟]
+
+```bash
+scaffold gencode --project_id=<id> --env=<env> --redis --queue-provider=redis
+scaffold build
+scaffold build-worker   # 編譯 Worker
+scaffold run-worker     # 執行 Worker
+```
+
+`--queue-provider` 支援 `redis`（Redis Stream）與 `sqs`；必須搭配 `--redis`。
+
+### API 行為的變化 [#api-行為的變化]
+
+啟用後，建立、更新與批次寫入**不會等資料庫完成**，而是回 **`202 Accepted`**（沒有回應主體），代表請求已被接受、排入佇列。刪除不走非同步，仍是同步回 `204`。
+
+<Important title="非同步寫入不會立即反映">
+  回 `202` 時資料還沒寫進資料庫，讀取可能暫時看不到。需要「寫完立刻讀到」或「寫入結果要拿來做後續步驟」的流程（例如結帳、庫存扣減），不要使用非同步寫入。
+</Important>
+
+### Worker 的運作 [#worker-的運作]
+
+| 機制 | 說明 |
+| --- | --- |
+| 雙重觸發的緩衝區 | 每隔 `WORKER_FLUSH_INTERVAL`（預設 5 秒）寫入一次；或某資料表的待寫入數量達到 `WORKER_BATCH_SIZE`（預設 100）就立即寫入 |
+| 批次合併 | 依欄位結構分組，多筆 `INSERT` 合併成一個多行 `INSERT`、多筆 `UPDATE` 合併成一個 `UPDATE ... CASE`，缺值的欄位仍會觸發資料庫預設值 |
+| 連線池 | 啟動時設定優化的連線池（最大連線 100、閒置 25） |
+| 快取失效 | 批次更新、刪除成功後，主動清除 Redis 中對應的快取鍵，避免讀到舊資料 |
+| 可靠確認 | 資料庫交易成功**且**快取清除後才向 Redis Stream 送出 `XAck`；Worker 中途崩潰時，訊息不會遺失，會由其他 Worker 重新處理 |
+| 水平擴展 | 利用 Redis Stream 消費者組，啟動多個 Worker 實例即可線性提高處理能力，不會重複處理 |
+
+## 排程 [#排程]
+
+在建立[工作流](/docs/workflow)時設定 Cron 排程，由雲端排程服務在指定時間呼叫該工作流。這補上了工作流「只能 HTTP 觸發」的限制，例如每天凌晨結算、每小時同步資料。
+
+詳見[工作流引擎的排程](/docs/workflow)。
+
+## Serverless 部署 [#serverless-部署]
+
+雲端部署時，`scaffold build` 會編譯出：
+
+| 執行檔 | 用途 |
+| --- | --- |
+| 主 API 執行檔 | 對接 API Gateway，處理 HTTP／REST／GraphQL，以 Lambda 執行 |
+| `ws_main` | 開啟 `--ws` 時另外編譯，對接 API Gateway WebSocket（`$connect`、`$disconnect`、`$default`） |
+
+- 以 Lambda 執行，**閒置時不產生運算費用**（pay-as-you-go），流量增加時自動擴展。
+- 專案的設定、工作流與 WebSocket 的連線狀態都存放在雲端的託管資料庫，不依賴常駐的伺服器記憶體。
+
+<Note title="與常駐資料庫比較">
+  常駐的 PostgreSQL 與應用伺服器即使沒有流量也要持續付費。Serverless 的運算部分按使用量計費，適合流量起伏大或早期的專案。
+</Note>
+
+## 方案的 API 速率上限 [#方案的-api-速率上限]
+
+| 方案 | API 速率上限 |
+| --- | --- |
+| Free | 10 RPS／Burst 30 |
+| Hobby | 30 RPS／Burst 60 |
+| Pro | 100 RPS／Burst 200 |
+| Business | 10000 RPS／Burst 5000 |
+
+超過上限的請求回 `429`。目前沒有每月請求額度與超額計費。
+
+數字以產品「方案」頁為準。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="寫入回 202，但查不到資料？">
+
+這是非同步寫入的正常行為，資料在佇列裡等 Worker 寫入（最多約 `WORKER_FLUSH_INTERVAL`）。確認 Worker 有在執行。需要立即一致的流程請關閉非同步寫入。
+
+</Accordion>
+<Accordion title="啟用 Redis 後某些欄位被清空？">
+
+請重新部署 API 後再試；專案頁首出現「立即更新」提示時，請先更新。
+
+</Accordion>
+<Accordion title="排程沒有執行？">
+
+確認工作流建立時有設定 Cron，且 Cron 表達式合法；刪除工作流會一併移除排程。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [工作流引擎](/docs/workflow)
+- [原子操作](/docs/atomic)
+- [運作原理](/docs/architecture)
+
+
+# 原子操作與防超賣
+
+- URL: https://revetw.github.io/cga-docs/docs/atomic
+- Summary: 用 @type=atomic 在高併發下安全地增減數字（庫存、點數），下限為 0，不足時回 409。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+在搶購活動中，大量使用者可能同時扣減同一筆庫存。如果流程是先讀取庫存、再寫回新的數字，兩個請求就可能讀到相同的值，最後造成超賣。本頁介紹的 `@type=atomic` 就是為了解決這類併發問題。
+
+在 `INT` 或 `BIGINT` 欄位標上 `@type=atomic`，CGA 會為該欄位產生專用的 `adjust` 端點。這個端點以單一的原子操作增減數字，並設有下限 0，數值不會被扣成負數。adjust 端點只在需要登入的路由中產生；如果資料表的 `PATCH` 是公開的，就不會產生 adjust 端點。
+
+```sql
+COMMENT ON COLUMN products.stock IS '庫存數量 @type=atomic';
+```
+
+<Note title="一般更新與 adjust 的差別">
+  一般的 `Create`、`Update` 與 `PATCH` 是直接設定絕對值，適合管理員補貨或初始化資料。`adjust` 則是相對增減，並保證操作的原子性。凡是可能同時發生的加減，都應該使用 `adjust`。
+</Note>
+
+## 運作方式 [#運作方式]
+
+### 端點 [#端點]
+
+| 協定 | 呼叫方式 |
+| --- | --- |
+| REST | `POST /api/{table}/{id}/{column}/adjust`，主體 `{"delta": -1}`（正數增加、負數扣減） |
+| GraphQL | mutation `adjust{Struct}{Column}(id, delta)` |
+| WebSocket | 經內部橋接，自動打到上述 REST 端點 |
+
+- 需要認證；授權等同該資源的 **`update`** 權限（見[權限](/docs/annotations/permissions)）。
+
+### 批次增減 [#批次增減]
+
+一次要扣多個品項（例如一張訂單有多件商品）時，用批次端點：
+
+```text
+POST /api/{table}/batch/{column}/adjust
+```
+
+```json
+[ { "id": 1, "delta": -2 }, { "id": 5, "delta": -1 } ]
+```
+
+- 一次最多 100 筆，**全部成功或全部不變**（同一個交易）。
+- 任何一筆會低於 0 回 `409`，任何一筆找不到回 `404`，整批都不會寫入。
+- 授權與單筆 `adjust` 相同。
+- `uuid` 主鍵的路徑參數是 `{uuid}`。
+
+### 回應 [#回應]
+
+| 狀態碼 | 說明 |
+| --- | --- |
+| `200` | 成功，回傳更新後的資料 |
+| `404` | 找不到該筆資料 |
+| `409` | 扣減後會低於 0（庫存不足），資料不變 |
+| `403` | 沒有 `update` 權限 |
+
+### 兩種執行路徑 [#兩種執行路徑]
+
+<Mermaid
+  chart={`flowchart TD
+  R{有 Redis?} -->|有| L[Redis Lua 閘門<br/>庫存空→直接擋] --> D[DB 原子 SQL<br/>權威落庫]
+  R -->|沒有| D
+  D --> Z[下限 0 · 不足回 409]`}
+/>
+
+| 模式 | 做法 |
+| --- | --- |
+| 無 Redis | 單條原子 SQL：`SET col = col + :delta WHERE id = ? AND col + :delta >= 0`，靠 PostgreSQL 的列級鎖序列化併發請求，天然防超賣 |
+| 有 Redis（模型 X） | 以 Redis Lua 作為快速閘門：庫存已空的請求在 Redis 就被擋下，**不碰資料庫**（防洪）；通過的請求再執行權威的原子 SQL。**資料庫永遠是最終準則**，一定一致 |
+
+Redis 故障時會無痛降級為純 SQL 模式。
+
+## 先決條件 [#先決條件]
+
+- 欄位型別是 `INTEGER`／`BIGINT`。
+- 資料表有 [`@oso`](/docs/annotations/permissions) 規則，讓呼叫者具備 `update` 權限。
+
+## 程序 [#程序]
+
+<Steps>
+<Step>
+
+### 標記欄位 [#標記欄位]
+
+在 `products.stock` 的註解加上 `@type=atomic`（可與 `@type=admin_only` 疊加，讓一般使用者不能直接改庫存）。
+
+</Step>
+<Step>
+
+### 儲存並部署 [#儲存並部署]
+
+部署後會生成 `/api/products/{id}/stock/adjust` 端點。
+
+</Step>
+<Step>
+
+### 呼叫 adjust [#呼叫-adjust]
+
+用 Swagger 或指令扣庫存。
+
+</Step>
+</Steps>
+
+```bash
+# 扣 1 件庫存
+curl -X POST http://localhost:8080/api/products/1/stock/adjust \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"delta": -1}'
+
+# 補貨 100 件
+curl -X POST http://localhost:8080/api/products/1/stock/adjust \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"delta": 100}'
+```
+
+## 範例：搶購 [#範例搶購]
+
+庫存 20，50 個使用者同時送出 `{"delta": -1}`：
+
+- 剛好 **20 個**成功（`200`）；
+- 其餘 **30 個**得到 `409`；
+- 庫存最後是 0，沒有超賣。
+
+## 配套寫法 [#配套寫法]
+
+| 需求 | 做法 |
+| --- | --- |
+| 庫存不能被使用者直接改 | `@type=atomic @type=admin_only` |
+| 扣庫存與建立訂單要一起成功 | 在[工作流的 transactionNode](/docs/workflow/data-and-transactions) 中先 `adjust` 再建立訂單，任一步失敗整段回滾 |
+| 用 SQL Builder 自訂更新 | 對 `atomic` 欄位只能寫 `col = col ± :n`，且 `WHERE` 要有 `col >= :n` 或 `col + :n >= 0`，見[進階 API 能力](/docs/advanced-api) |
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="沒有生成 adjust 端點？">
+
+確認欄位是整數型別，註解寫的是 `@type=atomic`（不加引號），並已儲存、部署。
+
+</Accordion>
+<Accordion title="呼叫 adjust 回 403？">
+
+呼叫者的角色在 `@oso` 規則中沒有 `update` 權限。`adjust` 的授權等同 `update`。
+
+</Accordion>
+<Accordion title="庫存變成負數？">
+
+用 `adjust` 不會。若是用一般的 `PUT`／`PATCH` 直接寫入負值，那是設定絕對值，不受下限保護；請把庫存欄位同時標 `admin_only`。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [特殊欄位 @type](/docs/annotations/column-types)
+- [工作流引擎](/docs/workflow)
+- [非同步與效能](/docs/async-performance)
+
+
+# 認證、角色與 2FA
+
+- URL: https://revetw.github.io/cga-docs/docs/auth
+- Summary: 專案 API 的登入、註冊、token 換發、API Key 與第三方登入流程。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本章說明專案 API 內建的會員認證機制：使用者如何註冊與登入、token 如何使用與換發，以及角色與權限如何決定使用者能做什麼。如果你正在串接前端的登入流程，本章是主要的參考資料。
+
+認證機制由下列部分組成：
+
+- 以 JWT 作為存取憑證，分為 access token 與 refresh token。
+- 以 API Key 保護尚未取得 token 的端點，例如登入與註冊。
+- 角色與權限由資料庫的 `users`、`roles`、`user_roles` 資料表，搭配 [`@oso` 註解](/docs/annotations/permissions)決定。
+- 可選的兩步驟驗證（TOTP），詳見[兩步驟驗證](/docs/auth/two-factor)。
+
+<Note title="API Key 屬於公開金鑰">
+  API Key 的作用是擋下完全沒有身分的請求，例如大量的自動註冊，因此不是機密，可以放在前端程式碼中。真正需要妥善保護的是使用者的 access token 與 refresh token。
+</Note>
+
+## 運作方式 [#運作方式]
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant C as 前端
+  participant A as 專案 API
+  C->>A: POST /api/auth/register（X-API-KEY）
+  A-->>C: 201 使用者
+  C->>A: POST /api/auth/login（X-API-KEY）
+  A-->>C: access_token + refresh_token
+  C->>A: GET /api/posts（Authorization: Bearer access）
+  A-->>C: 資料
+  C->>A: POST /api/auth/refresh（refresh_token）
+  A-->>C: 新的 access_token`}
+/>
+
+### 端點 [#端點]
+
+| 端點 | 認證 | 說明 |
+| --- | --- | --- |
+| `POST /api/auth/register` | `X-API-KEY` | 註冊 |
+| `POST /api/auth/login` | `X-API-KEY` | 登入，取得 token |
+| `POST /api/auth/refresh` | refresh token | 以 refresh token 換發新的 access token |
+| `POST /api/auth/logout` | `X-API-KEY` | 登出 |
+| `GET /api/users/me` | Bearer token | 目前登入者的資料，另含 `two_factor_enabled`（是否已啟用兩步驟驗證） |
+| `POST /api/auth/forgot-password` | — | 發起重設密碼（寄送驗證碼） |
+| `GET /api/auth/{provider}/login` | — | 第三方登入入口（OAuth） |
+| `GET`／`POST /api/auth/{provider}/callback` | — | 第三方登入回呼（Apple 使用 `POST`） |
+| `POST /api/auth/{provider}/token` | `X-API-KEY` | 以授權碼換取第三方的 access token（例如 LINE） |
+| `POST /api/auth/2fa/*` | 依端點而異 | 見[兩步驟驗證](/docs/auth/two-factor) |
+
+### 註冊 [#註冊]
+
+```bash
+curl -X POST http://localhost:8080/api/auth/register \
+  -H "X-API-KEY: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account": "new@example.com", "password": "password123"}'
+```
+
+| 欄位 | 規則 |
+| --- | --- |
+| `account` | 必填；Email 或 E.164 國際電話格式（例如 `+886912345678`） |
+| `password` | 必填；至少 8 個字元 |
+
+- 成功回 `201`；帳號已存在回 `409`。
+- 新使用者會自動獲得 `user` 角色（角色 id 4）。
+
+### 登入 [#登入]
+
+```bash
+curl -X POST http://localhost:8080/api/auth/login \
+  -H "X-API-KEY: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account": "new@example.com", "password": "password123"}'
+```
+
+```json
+{
+  "code": 200,
+  "message": "OK",
+  "data": {
+    "access_token": "eyJhbGciOi...",
+    "refresh_token": "eyJhbGciOi..."
+  }
+}
+```
+
+- 帳號或密碼錯誤回 `401`。
+- 同時會設定一個 `access_token` Cookie（`HttpOnly`、`Secure`），供瀏覽器直接使用。
+- 已啟用 2FA 的使用者不會直接拿到 token，見[兩步驟驗證](/docs/auth/two-factor)。
+
+### 使用 access token [#使用-access-token]
+
+私有端點在 `Authorization` 標頭帶 Bearer token：
+
+```bash
+curl http://localhost:8080/api/users/me \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+伺服器先從 `Authorization` 標頭取 token；沒有時，再從 `access_token` Cookie 取。
+
+### 換發 token [#換發-token]
+
+access token 過期後，用 refresh token 換新的：
+
+```bash
+curl -X POST http://localhost:8080/api/auth/refresh \
+  -H "Content-Type: application/json" \
+  -d '{"refresh_token": "eyJhbGciOi..."}'
+```
+
+回傳新的 `access_token`。refresh token 無效或過期回 `401`，使用者需要重新登入。
+
+### Refresh token 的撤銷 [#refresh-token-的撤銷]
+
+下列情況，舊的登入會失效、不能再用 refresh token 換新的 access token：
+
+- 使用者**修改密碼**之後，修改前簽發的登入（含 refresh token）都失效；
+- 帳號被**停用或刪除**。
+
+已簽發的 access token 是無狀態的，要等到期才失效（預設 120 分鐘，可在[專案設定](/docs/project-management/settings)調整），撤銷只影響用 refresh token 換新的 access token。功能上線前簽發、沒有狀態戳記的舊 refresh token，仍會照常使用到自然過期（最多 7 天）。
+
+### Token 內容與時效 [#token-內容與時效]
+
+- JWT 中包含使用者 id 與角色 `roles`，權限判斷就是依據這些角色。
+- access token 與 refresh token 使用各自的密鑰，時效由企業設定（`JWTExpiration`、`JWTRefreshExpiration`）決定。
+
+### 其他登入方式 [#其他登入方式]
+
+| 方式 | 說明 |
+| --- | --- |
+| OAuth | `GET /api/auth/{provider}/login`，支援 Google、GitHub、Facebook、LINE、Apple；完成後導回你設定的 redirect 網址，並把 `access_token` 與 `refresh_token` 放在網址的 **`#fragment`**（`#access_token=...&refresh_token=...`），**不是** query。前端要讀 `location.hash`，取得後立刻清掉網址。Apple 的 callback 使用 `POST`。已啟用 2FA 的使用者見[兩步驟驗證](/docs/auth/two-factor) |
+| 忘記密碼 | `POST /api/auth/forgot-password`，帶 `account`（Email 或電話），系統產生**驗證碼**並寄送給使用者；使用者用這個驗證碼當作 `password` 登入，就會被設為新密碼 |
+
+## 先決條件 [#先決條件]
+
+- 專案的 schema 中有 `users` 資料表（預設 schema 已包含 `users`、`roles`、`user_roles`）。
+- 已取得專案的 API Key，見[總覽](/docs)。
+
+## 程序 [#程序]
+
+<Steps>
+<Step>
+
+### 建立 users [#建立-users]
+
+使用預設 schema，或自行建立。`password_hash` 欄位要標 `@type=encode @rule=hide`，並用 `@oso` 設定權限。
+
+</Step>
+<Step>
+
+### 註冊與登入 [#註冊與登入]
+
+呼叫 `register` 建立使用者，再 `login` 取得 token。
+
+</Step>
+<Step>
+
+### 呼叫私有端點 [#呼叫私有端點]
+
+帶 `Authorization: Bearer <access_token>`。
+
+</Step>
+<Step>
+
+### 設定權限規則 [#設定權限規則]
+
+在資料表加上 [`@oso`](/docs/annotations/permissions)，驗證不同角色的行為。
+
+</Step>
+<Step>
+
+### （選用）啟用 2FA [#選用啟用-2fa]
+
+見[兩步驟驗證](/docs/auth/two-factor)。
+
+</Step>
+</Steps>
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="呼叫 login／register 回 401「api key is required」？">
+
+這兩個端點必須帶 `X-API-KEY` 標頭，且值要與專案的 API Key 相符。缺少回 `api key is required`，不符回 `invalid api key`。
+
+</Accordion>
+<Accordion title="帶了 token 還是 401？">
+
+確認格式是 `Authorization: Bearer <token>`（Bearer 後有空格），且 token 沒有過期。過期請用 `refresh` 換發。
+
+</Accordion>
+<Accordion title="403？">
+
+token 有效但角色不被資料表的 `@oso` 規則允許。檢查[權限規則](/docs/annotations/permissions)。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [角色與權限](/docs/auth/roles)
+- [兩步驟驗證](/docs/auth/two-factor)
+- [權限 @oso](/docs/annotations/permissions)
+- [自動生成的 API](/docs/generated-api)
+
+
+# 角色與權限
+
+- URL: https://revetw.github.io/cga-docs/docs/auth/roles
+- Summary: 預設的 users、roles、user_roles 資料表，角色如何進入 JWT，以及 owner-scoped 的做法。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁說明終端使用者的角色如何運作：角色存放在資料庫，登入時寫入 JWT，之後再由資料表上的 [`@oso` 規則](/docs/annotations/permissions)決定每個角色可以做什麼。這裡的角色是你應用程式的使用者角色，與後台開發團隊的專案角色是兩套不同的機制，後者請見[成員與角色](/docs/project-management/members)。
+
+## 預設資料表 [#預設資料表]
+
+預設 schema 包含三張認證相關的表：
+
+| 資料表 | 用途 | 主要欄位 |
+| --- | --- | --- |
+| `users` | 使用者 | `id`、`account`、`provider`、`password_hash`、`is_active`、`totp_secret`、`created_at`、`updated_at` |
+| `roles` | 角色定義 | `id`、`name`（唯一）、`description` |
+| `user_roles` | 使用者與角色的對應 | `user_id`、`role_id` |
+
+`users` 的 `(provider, account)` 組合唯一。`provider` 表示登入方式，例如 `email`、`phone`、`google`、`github`、`line`。
+
+預設角色：
+
+| id | name | 說明 |
+| --- | --- | --- |
+| 1 | `admin` | 超級管理員，擁有所有權限 |
+| 2 | `editor` | 可以看、編輯 |
+| 3 | `viewer` | 只能看 |
+| 4 | `user` | 一般使用者，可讀寫自己的資料 |
+| 5 | `manager` | 商品管理員，可讀寫商品資料 |
+
+## 運作方式 [#運作方式]
+
+1. 登入時，`GetRolesByUserID` 查詢 `user_roles` 取得該使用者的角色名稱。
+2. 角色放進 access token 的 `roles`。
+3. 每個請求，權限檢查以 token 中的角色與使用者 id 評估 `@oso` 規則。
+4. 註冊時自動新增一筆 `user_roles`，角色為 `user`（id 4）。
+
+要變更某個使用者的角色，編輯 `user_roles`（在 Data Manage 或透過 API，需要 admin 權限）。已簽發的 token 要到下次登入或換發後才會反映新角色。
+
+## users 資料表的預設權限 [#users-資料表的預設權限]
+
+預設 `users` 資料表註解已內建規則：
+
+```sql
+COMMENT ON TABLE users IS '使用者核心資料表 @oso={"rules":[
+  {"actor":"admin","actions":["read","create","update","delete"],"condition":null},
+  {"actor":"user","actions":["read","update"],
+    "condition":{"field":"id","operator":"eq","target":"actor.id"}}
+]}';
+```
+
+| 角色 | 效果 |
+| --- | --- |
+| `admin` | 對所有使用者讀寫 |
+| `user` | 只能讀取與修改 `id` 等於自己的那一筆 |
+
+`is_active` 與 `totp_secret` 都標了 `@type=admin_only`，一般使用者改不到。
+
+`roles` 與 `user_roles` 的預設權限：
+
+| 資料表 | `admin` | `user` |
+| --- | --- | --- |
+| `roles` | 讀寫 | 只能讀取 |
+| `user_roles` | 讀寫 | 只能讀取 `user_id` 等於自己的資料 |
+
+其他角色（`editor`、`viewer`、`manager`）在預設資料表上**沒有任何規則**，需要時自己加到 `@oso`。
+
+## owner-scoped：只能管自己的資料 [#owner-scoped只能管自己的資料]
+
+這是最常用的模式：使用者只能看與改自己建立的資料。
+
+<Steps>
+<Step>
+
+### 加上擁有者欄位 [#加上擁有者欄位]
+
+在資料表加一個 `user_id` 欄位，標 [`@type=auto_set_user_id`](/docs/annotations/column-types)，建立時自動填入目前使用者。
+
+</Step>
+<Step>
+
+### 寫 `@oso` 規則 [#寫-oso-規則]
+
+給 `user` 角色建立權限，並讓讀、改、刪帶上 `user_id eq actor.id` 的條件。
+
+</Step>
+</Steps>
+
+```sql
+COMMENT ON COLUMN notes.user_id IS '擁有者 @type=auto_set_user_id';
+COMMENT ON TABLE notes IS '筆記 @oso={"rules":[
+  {"actor":"admin","actions":["*"],"condition":null},
+  {"actor":"user","actions":["create"],"condition":null},
+  {"actor":"user","actions":["read","update","delete"],
+    "condition":{"field":"user_id","operator":"eq","target":"actor.id"}}
+]}';
+```
+
+效果：`user` 呼叫 `GET /api/notes` 時，系統自動加上 `WHERE user_id = <自己的 id>`；呼叫 `PUT /api/notes/{別人的 id}` 會被拒絕。
+
+## 範例 [#範例]
+
+### 目前登入者 [#目前登入者]
+
+```bash
+curl http://localhost:8080/api/users/me \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+### 查詢某使用者的角色 [#查詢某使用者的角色]
+
+```bash
+curl http://localhost:8080/api/users/1/roles \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+## 相關資源 [#相關資源]
+
+- [認證、角色與 2FA](/docs/auth)
+- [權限 @oso](/docs/annotations/permissions)
+- [特殊欄位 @type](/docs/annotations/column-types)
+
+
+# 兩步驟驗證（2FA）
+
+- URL: https://revetw.github.io/cga-docs/docs/auth/two-factor
+- Summary: 與 Google Authenticator 相容的 TOTP 兩步驟驗證：啟用條件、端點、登入流程與防護機制。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+CGA 內建兩步驟驗證（TOTP），與 Google Authenticator 等驗證器 App 相容。使用者啟用後，登入時除了密碼，還需要輸入 App 上顯示的 6 位數驗證碼。本頁說明啟用條件、相關端點與登入流程，以及遺失裝置時的處理方式；建議至少為具有管理權限的帳號啟用。
+
+## 啟用條件 [#啟用條件]
+
+只要 `users` 資料表有 `totp_secret` 欄位，產生 API 時就會自動產生 2FA 端點與兩步驟登入流程。預設 schema 已包含此欄位。
+
+```sql
+"totp_secret" VARCHAR(255),
+COMMENT ON COLUMN "users"."totp_secret" IS 'TOTP 金鑰（空=未啟用、有值=已啟用）@rule=hide @type=admin_only';
+```
+
+<Important title="舊專案需要補欄位">
+  如果你的 `users` 資料表沒有 `totp_secret`，系統偵測不到，**完全不會產生 2FA 相關程式碼**。請先加上這個欄位與註解，再儲存並部署。
+</Important>
+
+| 欄位語意 | 說明 |
+| --- | --- |
+| 空值 | 該使用者未啟用 2FA |
+| 有值 | 已啟用 2FA |
+| `@rule=hide` | 金鑰不會出現在任何 API 回應 |
+| `@type=admin_only` | 非 `admin` 經一般 CRUD（REST、GraphQL、WebSocket）寫入的值會被靜默剝除。一般使用者只能透過下面的 2FA 專屬端點變更 |
+
+## 端點 [#端點]
+
+Swagger 的標籤是 `2fa`。
+
+| 端點 | 認證 | 說明 |
+| --- | --- | --- |
+| `POST /api/auth/2fa/setup` | Bearer | 產生新金鑰，回傳 `secret` 與 `otpauth_url`（前端用來畫 QR Code）。**此步尚未啟用**。驗證器 App 顯示的發行者（issuer）是**專案名稱**，沒有名稱時才用 API 網域 |
+| `POST /api/auth/2fa/activate` | Bearer | 帶 `secret` 與驗證器 6 碼；驗證成功才寫入並正式啟用。已啟用時回 `409`，需先停用 |
+| `POST /api/auth/2fa/disable` | Bearer | 帶目前的 6 碼確認本人，成功後清空金鑰、停用 |
+| `POST /api/auth/2fa/login` | `X-API-KEY` | 兩步驟登入的第二步 |
+
+驗證碼欄位 `code` 必須是 6 位數字。
+
+## 兩步驟登入流程 [#兩步驟登入流程]
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant C as 前端
+  participant A as 專案 API
+  C->>A: POST /api/auth/login（帳號 + 密碼）
+  A-->>C: mfa_required: true + mfa_token（短效）
+  C->>A: POST /api/auth/2fa/login（mfa_token + 6 碼）
+  A-->>C: access_token + refresh_token`}
+/>
+
+啟用 2FA 的使用者，`POST /api/auth/login` 密碼正確時**不再直接發 token**，改回：
+
+```json
+{
+  "code": 200,
+  "message": "OK",
+  "data": {
+    "mfa_required": true,
+    "mfa_token": "eyJhbGciOi..."
+  }
+}
+```
+
+前端再帶 `mfa_token` 與驗證器 App 上的 6 碼，呼叫第二步：
+
+```bash
+curl -X POST http://localhost:8080/api/auth/2fa/login \
+  -H "X-API-KEY: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"mfa_token": "eyJhbGciOi...", "code": "123456"}'
+```
+
+成功後回傳正式的 `access_token` 與 `refresh_token`。
+
+- `mfa_token` 是短效 token（簽發時效 5 分鐘）。
+- 沒有啟用 2FA 的使用者，行為完全不變：一次登入就拿到 token。
+- **OAuth 登入**與工作流中的 `UsersService.Login` 也一律走 `mfa_token` 兩步流程。OAuth 的 redirect 會在網址的 `#fragment` 帶 `mfa_required=true&mfa_token=...`（與 token 一樣放在 `#` 後面，不是 query）；前端讀到 `mfa_required` 時，改走第二步 `2fa/login`。
+
+## 防護機制 [#防護機制]
+
+`disable` 與 `login` 的驗證碼檢查有以下防護：
+
+| 機制 | 說明 |
+| --- | --- |
+| 錯誤鎖定 | 同一使用者**連續錯誤 5 次**，鎖定 5 分鐘，回 `429` |
+| 防重放 | 已使用過的驗證碼，在有效期內不可再次使用 |
+
+<Note title="多副本部署">
+  錯誤計數與防重放的狀態存放在單一行程的記憶體。多個副本部署時，各副本各自計數。
+</Note>
+
+## 使用方法 [#使用方法]
+
+### 使用者啟用 2FA [#使用者啟用-2fa]
+
+<Steps>
+<Step>
+
+### 登入並呼叫 setup [#登入並呼叫-setup]
+
+用 access token 呼叫 `POST /api/auth/2fa/setup`，取得 `secret` 與 `otpauth_url`。
+
+</Step>
+<Step>
+
+### 掃描 QR Code [#掃描-qr-code]
+
+前端把 `otpauth_url` 畫成 QR Code，使用者用 Google Authenticator 掃描。
+
+</Step>
+<Step>
+
+### 呼叫 activate [#呼叫-activate]
+
+使用者輸入 App 顯示的 6 碼，前端送 `secret` 與 `code` 到 `POST /api/auth/2fa/activate`。成功後 2FA 即啟用。
+
+</Step>
+</Steps>
+
+### 後台強制停用 [#後台強制停用]
+
+使用者無法登入（例如遺失手機）時，admin 可以在 [Data Manage](/docs/data-management) 的 `users` 資料表，對該使用者使用「**停用 2FA**」（清空其 `totp_secret`）強制停用。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="沒有產生 /auth/2fa 端點？">
+
+確認 `users` 資料表有 `totp_secret` 欄位，並在加欄位後儲存並部署。
+
+</Accordion>
+<Accordion title="activate 回 409？">
+
+該使用者已啟用 2FA。需要先以 `disable` 停用，再重新 `setup`。
+
+</Accordion>
+<Accordion title="輸入正確的驗證碼卻失敗？">
+
+檢查手機時間是否準確（TOTP 依賴時間），以及同一個驗證碼是否已經用過。連續錯誤 5 次會鎖定 5 分鐘（`429`）。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [認證、角色與 2FA](/docs/auth)
+- [角色與權限](/docs/auth/roles)
+- [特殊欄位 @type](/docs/annotations/column-types)
+
+
+# 資料維護
+
+- URL: https://revetw.github.io/cga-docs/docs/data-management
+- Summary: 在後台瀏覽、篩選、編輯、匯入匯出資料，產生假資料，用 SQL 轉成 API，以及使用 SQL Console。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+Data Manage 是管理專案資料的後台介面，可用來瀏覽與維護資料、把 SQL 轉成 API，以及在必要時直接執行 SQL。本頁依序說明這三個分頁的功能與限制，並特別標示會直接異動資料的操作。介面分為三個分頁：
+
+| 分頁 | 用途 | 注意 |
+| --- | --- | --- |
+| 資料維護 | 以表格瀏覽、篩選、編輯、批次、匯入匯出 | 日常使用 |
+| SQL | 寫 SQL 並轉成 API 端點（SQL Builder） | 見[進階 API 能力](/docs/advanced-api) |
+| SQL Console | 直接執行 SQL | 會直接異動資料；admin 可寫入，檢視者（viewer）只能唯讀；線上環境不顯示 |
+
+<Important title="線上環境（prod）為唯讀">
+  切換到線上環境時，Data Manage 會進入唯讀模式：不會顯示 SQL Console 分頁，SQL 分頁也只能檢視。需要修改正式資料時，請透過你的應用程式或專案 API 進行。
+</Important>
+
+## 運作方式 [#運作方式]
+
+- 介面依專案 API 的 Swagger 動態產生：讀取該環境 API 的 `/swagger/doc.json`，據此得知有哪些資料表、欄位、必填與型別，所以資料表一改、重新部署，這裡的表格與表單就跟著變。
+- 所有資料操作都透過專案自己的 API 進行，因此遵守與一般呼叫相同的驗證與註解規則。
+- 後台以你在專案的角色呼叫 API：owner、admin、editor 以 `admin` 身分，viewer 使用唯讀角色（可讀取所有資料表，不能寫入），見[專案與環境](/docs/project-management)。檢視者進入資料維護時，新增、編輯、刪除、匯入等寫入操作會被隱藏。
+- 沒有部署過的專案沒有 API，也就沒有資料可看。先到[儲存、檢查與部署](/docs/schema-designer/save-and-checks)完成部署。
+
+## 資料維護 [#資料維護]
+
+### 瀏覽與篩選 [#瀏覽與篩選]
+
+1. 選擇目標資料表；選擇後顯示該表的維護介面。
+2. 表格支援分頁、排序，以及依欄位搜尋。
+3. 新增篩選：選欄位、運算子、值。運算子與 API 的[列表查詢](/docs/generated-api/list-queries)一致：
+
+| 運算子 | 說明 |
+| --- | --- |
+| `eq` / `neq` | 等於、不等於 |
+| `gt` / `gte` / `lt` / `lte` | 大於、大於或等於、小於、小於或等於 |
+| `like` | 模糊查詢 |
+| `in` | 包含於 |
+
+4. 分組與聚合：設定「分組依據」與聚合計算（如 `count`），在聚合結果面板檢視統計。使用分組時，至少要有一個聚合函數。
+5. 「重設」會清掉所有篩選、排序與聚合條件；「重新整理」用目前條件重取資料。
+
+### 關聯資料與複合主鍵 [#關聯資料與複合主鍵]
+
+- 有外鍵關聯的資料列可以展開，看到該筆的關聯資料與總筆數。
+- 複合主鍵的資料表，用「依複合主鍵查詢」表單，輸入每個主鍵欄位後查詢。
+
+### 向量搜尋 [#向量搜尋]
+
+資料表有向量欄位時，可以直接測試[向量相似度搜尋](/docs/advanced-api)：貼上由你的 AI 模型（OpenAI、HuggingFace、CLIP 等）預先算好的特徵向量陣列，例如 `[0.15, -0.23, 0.45]`，找出相似的資料。格式必須是 JSON 數字陣列。
+
+### 新增、編輯與刪除 [#新增編輯與刪除]
+
+| 動作 | 說明 |
+| --- | --- |
+| 新增項目 | 開啟表單，欄位依 schema 產生，必填欄位有標示 |
+| 編輯 | 開啟同一個表單；沒有變更時會提示「沒有偵測到任何變更」 |
+| 設為 NULL | 欄位可設為 `NULL` |
+| JSON 欄位 | 以專用的編輯器檢視與編輯 |
+| 刪除 | 需二次確認，操作無法復原 |
+| 停用 2FA | 在 `users` 資料表的資料列上，可以替該使用者**停用兩步驟驗證**（清空其 `totp_secret`），需二次確認 |
+| 批次刪除 | 勾選多列後「批次刪除」，需二次確認 |
+
+建立時若與既有資料衝突（例如唯一值重複），會提示可能已存在相同記錄。
+
+<Note title="被隱藏或自動處理的欄位">
+  `@rule=hide` 的欄位不會出現在 API 回應中，所以這裡讀不到；`@type=auto_createdtime` 等自動欄位由伺服器填入。見[註解系統](/docs/annotations)。
+</Note>
+
+### 匯入與匯出 [#匯入與匯出]
+
+- 匯出：整張表匯出成 CSV 或 JSON。
+- 匯入：選擇 CSV 或 JSON 檔，解析後進入「匯入欄位對應」：把檔案欄位對應到資料庫欄位（必填欄位以紅色星號標示，必須全部對應），不需要的欄位選「忽略」。成功後會顯示匯入筆數。
+
+<Tip>
+  大量資料用匯入，不要一筆一筆新增。程式化的大量寫入請用[批次端點](/docs/generated-api)。
+</Tip>
+
+### 產生假資料 [#產生假資料]
+
+用於開發測試：
+
+1. 輸入要產生的筆數（1–1000）。
+2. 為每個欄位選擇假資料的類型，系統會依欄位提供智慧預設。
+3. 確認後產生並寫入。欄位類型分成常用、數字、文字、日期時間、姓名／個人資訊、聯絡方式、地址、網路、JSON、向量等類別，系統會依欄位名稱自動猜測合適的類型，你可以逐一修改。
+
+## SQL 轉 API [#sql-轉-api]
+
+在「SQL」分頁撰寫 SQL，直接產生一個 API 端點，適合報表與複雜查詢。規則與安全限制詳見[進階 API 能力：自訂 SQL 端點](/docs/advanced-api)。操作流程：
+
+<Steps>
+<Step>
+
+### 撰寫與試跑 [#撰寫與試跑]
+
+寫 SQL，用 `:名稱` 當參數（例如 `WHERE id = :id`）。「參數」分頁填入測試值，按「執行」看結果。寫入型 SQL 用「試跑」：執行後回滾，不會真的寫入資料。
+
+</Step>
+<Step>
+
+### 檢查規則 [#檢查規則]
+
+「規則」分頁會顯示是否通過欄位標記規則（例如 `INSERT` 要寫 `NOW()`、`UPDATE` 必須有 `WHERE`），有問題會列出項目數。「最終 SQL」分頁預覽實際執行的 SQL。
+
+</Step>
+<Step>
+
+### 產生 API [#產生-api]
+
+按「將 SQL 產生 API」，填寫：
+
+- API 路徑：必須以 `/` 開頭，按「檢查」確認沒有被佔用；
+- 摘要與描述；
+- 確認自動產生的請求與回應結構；
+- **需要 Token 驗證**：預設開啟；使用 `:current_user_id`、寫入 `admin_only` 欄位，或 `UPDATE`／`DELETE` 時強制開啟。改成公開時會提示風險；
+- **僅限 admin 角色呼叫**：勾選後，只有 `admin` 角色能呼叫，其他已登入的使用者會收到 `403`（一定需要登入）；
+- 儲存時會用與產生器相同的規則檢查 SQL，不符合會回 `400` 並說明原因；
+- **單次最多影響筆數**（寫入型）：實際影響筆數超過這個值時，整筆異動會**撤銷並回 `409`**。
+
+</Step>
+<Step>
+
+### 部署 [#部署]
+
+儲存後要部署才會生效。已建立的 API 可在「管理透過 SQL 建立的 API」中編輯（不會產生重複的 API）、刪除，或「儲存至線上環境」（執行前會先確認，之後會重新部署 API）。
+
+</Step>
+</Steps>
+
+<Note>
+  含隱藏欄位的資料表（例如 `users`）不能用 `SELECT *`，請明確列出需要的欄位。
+</Note>
+
+## SQL Console [#sql-console]
+
+給管理者直接執行 SQL 的工具（側邊欄的「SQL Console」子連結可以直接開到這個分頁）：
+
+| 項目 | 說明 |
+| --- | --- |
+| 可執行 | **單一**的 `SELECT`／`WITH`／`INSERT`／`UPDATE`／`DELETE` |
+| 禁止 | DDL 與其他指令 |
+| 權限 | `admin` 可讀寫；專案檢視者（viewer）只能在**唯讀交易**中執行，不能異動資料；其他角色不可用 |
+| 執行方式 | 輸入後按「執行」或 `Ctrl`／`Cmd` + `Enter`；選取部分文字則只執行選取的語句 |
+| 保護 | 獨立交易、逾時 30 秒；**寫入類的 SQL 一律先試跑**（顯示會影響的筆數，確認後才真正執行）；`UPDATE`／`DELETE` 沒有 `WHERE` 時會再次確認；不可讀寫隱藏或加密的欄位（`@rule=hide`、`@type=encode`） |
+| 歷史紀錄 | 最近執行的 SQL，**只存在這個瀏覽器** |
+| 結果 | 顯示筆數；結果過多時只顯示前面一部分 |
+
+<Important title="Console 繞過權限層">
+  SQL Console 的資料修改**不經過** `@type=admin_only` 與 `@oso` 的表級權限（寫入後仍會清除 Redis 快取）。它是管理工具，請只在必要時使用，並注意 `UPDATE`／`DELETE` 的 `WHERE`。每次執行都會寫入稽核日誌（含使用者與 SQL）。
+</Important>
+
+如果看到「此專案的 API 尚未支援 SQL Console」，表示專案用的是舊版腳手架，需要重新產生並部署。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="選不到某張資料表，或表格是空的？">
+
+表可能還沒部署，或這個環境（dev／prod）尚未部署最新版。到 Swagger 確認端點是否存在，並確認選對環境。
+
+</Accordion>
+<Accordion title="新增資料回「已存在相同記錄」？">
+
+違反唯一值約束。檢查唯一欄位（例如 `users` 的 `(provider, account)`）。
+
+</Accordion>
+<Accordion title="匯入失敗？">
+
+確認檔案是 CSV 或 JSON、有資料，且所有必填欄位都已對應。外鍵欄位的值必須在被參照的表中存在。
+
+</Accordion>
+<Accordion title="找不到 SQL Console 分頁？">
+
+目前在線上環境（唯讀）。切回開發環境才會顯示，且需要 `admin` 角色。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [列表查詢](/docs/generated-api/list-queries)
+- [進階 API 能力](/docs/advanced-api)
+- [檔案儲存](/docs/file-storage)
+- [認證、角色與 2FA](/docs/auth)
+
+
+# 部署前端網站
+
+- URL: https://revetw.github.io/cga-docs/docs/deploy-frontend
+- Summary: 用 AI 工具搭配 cga-mcp 做網站並部署到 Cloudflare（靜態或 SSR）：流程、限制、版本與回滾，以及自訂網域。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁說明如何把前端網站發佈到網路上。CGA 的做法分成兩步：先在你自己的電腦上建置（build）網站，再由 cga-mcp 部署到 Cloudflare。後台的「網站」頁則用來查看部署紀錄、綁定自訂網域或刪除網站。
+
+| 項目 | 說明 |
+| --- | --- |
+| 做網站 | 用 AI 工具（Claude Code、Cursor 等）搭配 cga-mcp，串接專案的 API |
+| 部署 | 由 AI 透過 cga-mcp 發佈；平台不執行任何 build，也不經手你的檔案 |
+| 管理 | 後台側邊欄「網站」：部署紀錄、自訂網域、刪除 |
+
+<Note title="Web Builder 已停用">
+  先前的 Web Builder（視覺化編輯網頁）已經停用，舊網址會導到「網站」頁（`/sites`）。請改用本頁介紹的流程建立與部署網站。
+</Note>
+
+## 網站類型 [#網站類型]
+
+| 類型 | 部署到 | 適合 |
+| --- | --- | --- |
+| 靜態網站（`csr`） | Cloudflare Pages | 純前端（例如 Vite + React build 出來的檔案） |
+| 伺服器端渲染（`ssr`） | Cloudflare Workers | 需要在伺服器端產生頁面的網站 |
+
+網站建立後，**類型就固定**，之後不能改。預設網址由 Cloudflare 提供（靜態網站是 `*.pages.dev`）。新網站的網址用專案短代號加網站名稱組成（測試站會加 `t-` 前綴，例如 `t-xwgxt23u-salon.pages.dev`），不再是完整的專案 ID。
+
+## 運作方式 [#運作方式]
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant A as AI 工具（cga-mcp）
+  participant P as CGA 平台
+  participant C as Cloudflare
+  A->>A: 在本機 build 網站
+  A->>P: deploy/init（網站名稱、檔案數量與大小）
+  P-->>A: 只能上傳到這個網站的短時效憑證
+  A->>C: 直接上傳檔案
+  A->>P: deploy/commit（檔案清單、標頭與轉址）
+  P->>C: 建立部署
+  P-->>A: 這次部署的專屬網址`}
+/>
+
+- 平台的 Cloudflare 金鑰**不會**交給你；你拿到的憑證只能上傳到那個網站，且有時效。
+- 每次部署都有專屬網址，不會被之後的部署覆蓋；正式網址指向「目前版本」。
+- 可以回滾到先前的某次部署。
+- 網站內容分 dev 與 prod 兩個環境，各自計算數量。
+
+<Important title="網站的檔案全部公開">
+  build 出來的檔案任何人都看得到，**不要放任何密鑰**。專案的 API Key 是公開金鑰，可以放；使用者的 token 與第三方服務的金鑰不行（第三方金鑰由伺服器持有，見[第三方服務整合](/docs/integrations)）。
+</Important>
+
+## 限制 [#限制]
+
+| 項目 | 上限 |
+| --- | --- |
+| 每個專案的網站數量 | 不限 |
+| 網站名稱 | 小寫英文字母、數字與連字號，最長 20 字，開頭與結尾必須是英數 |
+| 單次部署的檔案數 | 20,000 個 |
+| 單一檔案大小 | 25 MB |
+| 單次部署的總大小 | 500 MB |
+| `_headers`、`_redirects` | 各 64 KB |
+| 部署頻率 | 每個網站每小時最多 30 次 |
+| 刪除網站、回滾 | 刪除限專案擁有者或管理員 |
+
+SSR 網站另外有 Worker 程式壓縮後的大小上限：10 MB。SSR 的伺服器端程式從 `env.CGA_API_BASE_URL` 取得 API 網址（這個值**已經包含 `/api`**，不要再自己加一次）。
+
+## 先決條件 [#先決條件]
+
+- 已安裝 cga-mcp 並登入，見[給 AI 與工具的整合指引](/docs/ai-reference)。
+- 專案已部署 API（網站要呼叫它）。
+- 你的 AI 工具已連到 cga-mcp。
+
+## 程序 [#程序]
+
+<Steps>
+<Step>
+
+### 安裝並連接 cga-mcp [#安裝並連接-cga-mcp]
+
+後台「MCP 與 Skill」頁有可直接複製的指令。見[給 AI 與工具的整合指引](/docs/ai-reference)。
+
+</Step>
+<Step>
+
+### 請 AI 做網站 [#請-ai-做網站]
+
+對 AI 說明需求並指定專案，例如：「用 Vite + React 做一個網站，串接專案 `<專案 ID>` 的 API，build 完部署到 dev。」AI 會讀取專案的 Swagger 來串接。
+
+</Step>
+<Step>
+
+### 部署到 dev 並驗證 [#部署到-dev-並驗證]
+
+部署完成後，網站會出現在後台「網站」頁。用預設網址在瀏覽器測試。
+
+</Step>
+<Step>
+
+### 部署到正式環境 [#部署到正式環境]
+
+dev 測好後，請 AI 部署到 prod。部署或修改**正式環境前，AI 一定會先請你同意**。
+
+</Step>
+<Step>
+
+### （選用）綁定自訂網域 [#選用綁定自訂網域]
+
+見下方。
+
+</Step>
+</Steps>
+
+## 部署紀錄、回滾與刪除 [#部署紀錄回滾與刪除]
+
+在「網站」頁展開某個網站可以看到：
+
+| 資訊 | 說明 |
+| --- | --- |
+| 版本與最後部署時間 | 目前網站的版本 |
+| 部署紀錄 | 每次部署的時間、狀態、專屬網址，並標示哪一個是「目前版本」 |
+| 刪除 | 網站**立即下線**，所有部署紀錄一併刪除，**無法復原**；限專案擁有者或管理員 |
+
+部署、回滾、刪除都會寫入操作紀錄（audit log）。
+
+## API 的 CORS [#api-的-cors]
+
+網站的瀏覽器程式要呼叫專案 API，網域必須在 API 的 CORS 允許來源中：
+
+- 專案 API 預設已允許 `https://*.pages.dev`，靜態網站不需要另外設定；SSR 網站的預設網域也已預設允許。
+- 你綁定的自訂網域會自動加進專案的 CORS 允許來源；解除網域時一併移除。
+
+## 自訂網域 [#自訂網域]
+
+在「網站」頁為某個網站綁定自己的網域：
+
+| 項目 | 說明 |
+| --- | --- |
+| 方案 | 需要支援自訂網域的方案（與 API 自訂網域共用同一個開關） |
+| 數量 | 每個專案（dev、prod 各自）最多 3 個網站網域 |
+| 網域格式 | 只能用**子網域**（例如 `www.example.com`）；根網域（`example.com`）無法設定 `CNAME` |
+| 憑證 | 自動核發 HTTPS 憑證 |
+
+<Steps>
+<Step>
+
+### 綁定 [#綁定]
+
+輸入子網域，按「綁定網域」。
+
+</Step>
+<Step>
+
+### 設定 DNS [#設定-dns]
+
+頁面會顯示要新增的 DNS 記錄（類型、名稱、值，可複製）。到你的 DNS 服務商新增這筆 `CNAME`。
+
+</Step>
+<Step>
+
+### 等待生效 [#等待生效]
+
+狀態會從「等待 DNS／憑證」變成「已啟用」，通常幾分鐘，最久約一小時。
+
+</Step>
+</Steps>
+
+<Important title="DNS 在 Cloudflare 時要設為 DNS only">
+  如果你的 DNS 放在 Cloudflare，那筆 `CNAME` 要設為 DNS only（灰色雲朵）。開啟代理（橘色雲朵）會一直卡在「等待」狀態。
+</Important>
+
+解除網域時，網站會立即停止回應這個網域，網域也會從 API 的 CORS 允許來源中移除，之後可以重新綁定。
+
+## API 自訂網域 [#api-自訂網域]
+
+要把你自己的網域連到專案的 API（例如 `api.example.com`），在企業設定的「API 自訂網域」分頁操作：
+
+<Steps>
+<Step>
+
+### 要求憑證 [#要求憑證]
+
+輸入網域，按「要求憑證」。平台會為你核發 SSL 憑證。
+
+</Step>
+<Step>
+
+### 設定 DNS [#設定-dns-1]
+
+在 DNS 服務商新增畫面上顯示的 CNAME 記錄，名稱與內容必須完全一致，用來驗證所有權。
+
+</Step>
+<Step>
+
+### 驗證 [#驗證]
+
+DNS 生效可能需要幾分鐘。按「驗證 DNS」，成功後網域就綁定到 API。
+
+</Step>
+</Steps>
+
+綁定後會列在「已啟用的 API 網域」，可直接造訪。
+
+<Note title="購買網域目前不開放">
+  後台的「購買新網域」頁暫時隱藏，舊的 `/domains` 網址會導向「網站」頁。需要網域請自行向網域註冊商購買。
+</Note>
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="網站頁是空的？">
+
+網站要由 AI 透過 cga-mcp 部署後才會出現。確認 cga-mcp 已登入、已連到你的 AI 工具，並指定了正確的專案。
+
+</Accordion>
+<Accordion title="部署被拒絕？">
+
+可能超過限制：檔案數或大小超限、名稱不合規則，或一小時內部署超過 30 次。
+
+</Accordion>
+<Accordion title="網站呼叫 API 被 CORS 擋下？">
+
+預設的 `*.pages.dev` 已允許。如果是自訂網域，確認它已成功綁定（狀態為「已啟用」）。
+
+</Accordion>
+<Accordion title="自訂網域一直是「等待 DNS／憑證」？">
+
+檢查 `CNAME` 的名稱與值是否與頁面顯示的完全一致；如果 DNS 在 Cloudflare，確認已設為 DNS only。
+
+</Accordion>
+<Accordion title="綁定自訂網域被擋？">
+
+確認方案支援自訂網域、輸入的是子網域而不是根網域，且沒有超過每個專案 3 個網站網域。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [給 AI 與工具的整合指引](/docs/ai-reference)
+- [檔案儲存](/docs/file-storage)
+- [認證、角色與 2FA](/docs/auth)
+- [Showcase：小型電商](/docs/showcase/ecommerce)
+
+
+# 錯誤與狀態碼速查
+
+- URL: https://revetw.github.io/cga-docs/docs/errors
+- Summary: 專案 API、認證、原子操作、工作流、部署與方案限制常見的 HTTP 狀態碼與錯誤訊息，以及排查方向。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁彙整專案 API、認證、原子操作、工作流、部署與方案限制中常見的 HTTP 狀態碼與錯誤訊息，並說明各自可能的原因與排查方向。遇到錯誤時，建議先確認狀態碼與回應中的訊息。專案 API 的錯誤格式是統一的：
+
+```json
+{ "code": 400, "message": "具體的錯誤訊息" }
+```
+
+錯誤回應一律是 `{ "code": ..., "message": "..." }`。直接呼叫第三方服務端點成功時會透傳原始回應，不套用成功時的外層格式（自訂 SQL 端點則一樣套用）。見[自動生成的 API](/docs/generated-api)。
+
+## 專案 API 的狀態碼 [#專案-api-的狀態碼]
+
+| 狀態碼 | 常見情境 | 排查 |
+| --- | --- | --- |
+| `200` / `201` / `204` | 成功 / 建立成功 / 成功且沒有回應主體（刪除、批次更新、批次刪除） | — |
+| `202` | 非同步寫入已接受，尚未寫入資料庫 | 見[非同步與效能](/docs/async-performance) |
+| `400` | 請求格式錯誤、`@validate` 驗證失敗、`NOT NULL` 欄位缺值、值超出範圍或格式錯誤、`CHECK` 不成立 | 對照 Swagger 的請求結構與[驗證規則](/docs/annotations/validation-and-output) |
+| `401` | 沒有 token、token 無效或過期；缺少或錯誤的 `X-API-KEY` | 見[認證](/docs/auth) |
+| `403` | 已認證，但 [`@oso`](/docs/annotations/permissions) 規則不允許；工作流限定了可呼叫的角色；`@owner_can_set` 清單以外的值 | 檢查資料表的規則、工作流的角色限制與使用者的角色 |
+| `404` | 找不到資料 | 確認 id 與環境 |
+| `409` | 衝突：帳號已存在、`adjust` 庫存不足（含工作流裡的 `adjust`）、刪除仍被參照的紀錄、SQL API 影響筆數超過上限、2FA 已啟用、上傳到已存在的同名檔案（未帶 `overwrite`） | 依訊息處理 |
+| `422` | 外鍵指向不存在的紀錄 | 先建立被參照的紀錄 |
+| `429` | 超過方案的 API 速率上限；2FA 驗證碼連續錯誤被鎖定；同一個網站每小時部署超過 30 次 | 見[方案與帳單](/docs/project-management/plans-and-billing) |
+| `500` | 伺服器錯誤；工作流任一節點失敗一般也是 500 | 看 `message`；見[工作流](/docs/workflow) |
+| `502` | 第三方連接器的金鑰無效（對方回 `401`／`403`）、對方回 `5xx` 或連不上 | 到市集檢查該連接器的金鑰，見[第三方服務整合](/docs/integrations) |
+
+資料庫約束的錯誤訊息**不含資料值**，避免被用來探測其他資料是否存在。
+
+## 認證相關 [#認證相關]
+
+| 訊息或情境 | 狀態碼 | 說明 |
+| --- | --- | --- |
+| `api key is required` | `401` | `login`、`register`、`logout`、`2fa/login` 沒有帶 `X-API-KEY` |
+| `invalid api key` | `401` | `X-API-KEY` 與專案的 Public API Key 不符 |
+| `invalid username or password` | `401` | 帳號或密碼錯誤 |
+| `account already exists` | `409` | 註冊的帳號已存在 |
+| `invalid account format` | `400` | 帳號必須是 Email 或 E.164 電話格式 |
+| 密碼太短 | `400` | 註冊密碼至少 8 個字元 |
+| 2FA `activate` 已啟用 | `409` | 先停用再重新設定 |
+| 2FA 連續錯誤 5 次 | `429` | 鎖定 5 分鐘 |
+
+## 原子操作與資料 [#原子操作與資料]
+
+| 情境 | 狀態碼 |
+| --- | --- |
+| 直接呼叫 `adjust`，扣減後會低於 0 | `409` |
+| 在工作流中呼叫 `adjust` 庫存不足 | `409`（與直接呼叫相同），整段回滾 |
+| 建立時違反唯一約束（直接呼叫 API） | `409` |
+| 外鍵不存在 | `422` |
+
+## 工作流 [#工作流]
+
+| 情境 | 說明 |
+| --- | --- |
+| 節點執行失敗 | 一般回 `500`，`message` 為錯誤內容；在 `transactionNode` 內時整段已回滾 |
+| 呼叫者權限的 `apiNode` 被拒、或第三方連接器回可修正的 `4xx` | 工作流回同樣的 `4xx` |
+| 系統權限查無資料 | `404` |
+| webhook 來源驗證失敗（LINE／Telegram） | `401`，只回固定訊息 |
+| 自訂 `responseNode` | 回傳你設定的狀態碼與主體 |
+| 工作流數量達上限 | 建立時被擋下（`403`） |
+| SSRF 防護 | `httpRequestNode` 連到內網或雲端 metadata 位址會被阻擋 |
+
+## 平台後台與部署 [#平台後台與部署]
+
+| 情境 | 說明 |
+| --- | --- |
+| 儲存 schema 被擋下 | 回傳問題清單：`PK_MISSING`、`TYPE_UNSUPPORTED` 等，見[儲存、檢查與部署](/docs/schema-designer/save-and-checks) |
+| 部署或儲存回 `409` | 儲存後 schema 差異還在計算（約 20 秒）、已有建置或部署進行中、你開啟設計器後已有人存了新版本，或正式環境的部署計畫已過期（請重新產生部署計畫） |
+| `permission denied`（`403`） | 你的專案角色是檢視者（viewer），見[成員與角色](/docs/project-management/members) |
+| `reaching the max ... count`（`403`） | 達到方案上限（資料表、工作流等） |
+| 檔案上傳回 `403` | 專案的檔案容量（開發 + 線上合計）已達方案上限 |
+| Free 方案部署正式環境、Free／Hobby 邀請成員（`403`） | 方案不支援，升級方案 |
+| 備份還原回 `409` | 專案正在建置、部署或還原中，稍後再試 |
+| 正式環境部署計畫「無法執行」 | 這些變更在正式環境一定失敗，請回 dev 修正 |
+| 網站部署被拒 | 檔案數或大小上限、名稱不合規則，或每小時超過 30 次，見[部署前端網站](/docs/deploy-frontend) |
+| 方案不支援自訂網域 | `403`，升級方案 |
+
+## 排查流程 [#排查流程]
+
+1. 看狀態碼與 `message`。
+2. 在 Dashboard 的[API 呼叫紀錄](/docs/project-management/monitoring)用「只看錯誤」找到那筆請求。
+3. 對照該功能頁的「疑難排解」。
+4. 還是不行：到後台的支援頁建立工單。
+
+## 相關資源 [#相關資源]
+
+- [自動生成的 API](/docs/generated-api)
+- [認證、角色與 2FA](/docs/auth)
+- [安全最佳實務](/docs/security)
+
+
+# 檔案儲存
+
+- URL: https://revetw.github.io/cga-docs/docs/file-storage
+- Summary: 上傳與管理商品圖等檔案，取得公開連結與縮圖網址，以及用 API 程式化存取。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+專案中的商品圖、封面圖等靜態檔案，可以在後台的「File Storage」上傳與整理，並取得可直接引用的公開連結。本頁說明檔案存放的位置、容量限制、後台的操作方式，以及如何透過 API 在應用程式中上傳檔案。檔案存放在 S3，每個專案、每個環境都有各自獨立的目錄。
+
+| 項目 | 說明 |
+| --- | --- |
+| 目錄 | `public/{專案ID}/{環境}/`，dev 與 prod 分開 |
+| 容量 | 依方案，**開發與線上環境合計**：Free 1GB、Hobby 5GB、Pro 10GB、Business 不限（以方案頁為準）；後台頁面會顯示已用容量與上限，達上限後上傳會被拒絕（`403`） |
+| 公開連結 | 每個檔案都有可直接引用的網址 |
+
+## 運作方式 [#運作方式]
+
+- 後台會向平台取得有效期限為 1 小時的臨時憑證。這份憑證只能讀取、寫入與刪除你專案自己的目錄，因此不會碰到其他專案的檔案。
+- 瀏覽器直接把檔案傳到 S3，不經過你的專案 API。
+- 公開網址的格式是 `{檔案網域}/public/{專案ID}/{環境}/{路徑}`，經 CloudFront 提供。
+
+<Note title="後台上傳目前只接受圖片">
+  後台的上傳按鈕只接受**圖片**檔案（`image/*`），選了其他類型會被忽略並提示。需要上傳其他類型的檔案，請用[ Presigned URL 整合](/docs/integrations)的端點。
+</Note>
+
+## 後台功能 [#後台功能]
+
+| 功能 | 說明 |
+| --- | --- |
+| 上傳 | 可一次選多張，顯示上傳進度；**保留原檔名**，遇到同名檔案時可選「覆蓋」（會清除舊檔的 CDN 快取）、「自動改名」（`photo-1.jpg`…）或「取消」 |
+| 資料夾 | 建立資料夾，用名稱規劃（避免特殊字元） |
+| 搜尋 | 依名稱搜尋 |
+| 預覽 | 縮圖預覽，顯示類型、大小、最後修改時間 |
+| 複製連結 | 複製該檔案的公開網址 |
+| 下載 | 下載到本機 |
+| 重新命名 | 修改名稱 |
+| 移動 | 把選取的檔案或資料夾移到別的資料夾（不能移進自己內部） |
+| 刪除 | 單一或批次刪除，需二次確認，**無法復原** |
+| 載入更多 | 每頁 50 筆，往下載入更多 |
+
+<Note title="檢視者只能看">
+  專案角色為檢視者（viewer）時，後台會隱藏上傳、建立資料夾、重新命名、刪除與移動。
+</Note>
+
+## 圖片即時處理 [#圖片即時處理]
+
+公開網址支援在路徑前加上處理參數，由 CloudFront 的圖片處理服務即時產生，**不需要事先製作多種尺寸**（語法與 Thumbor 相同）：
+
+| 目的 | 寫法 |
+| --- | --- |
+| 縮放（等比例塞進框內） | `{檔案網域}/fit-in/300x400/public/{專案ID}/{環境}/test.png` |
+| 調整品質 | `{檔案網域}/filters:quality(40)/public/{專案ID}/{環境}/test.png` |
+| 裁切 | `{檔案網域}/10x10:100x100/public/{專案ID}/{環境}/test.png` |
+| 組合 | `{檔案網域}/fit-in/300x400/filters:quality(40)/10x10:100x100/public/{專案ID}/{環境}/test.png` |
+
+<Tip>
+  商品列表用縮小品質的縮圖，商品頁才載入原圖，可以明顯加快頁面速度。更多濾鏡見 [Thumbor filters](https://thumbor.readthedocs.io/en/latest/filters.html)。
+</Tip>
+
+## 程序 [#程序]
+
+### 上傳商品圖並寫入欄位 [#上傳商品圖並寫入欄位]
+
+<Steps>
+<Step>
+
+### 上傳 [#上傳]
+
+在「File Storage」上傳圖片，必要時先建立資料夾（例如 `products/`）。
+
+</Step>
+<Step>
+
+### 複製連結 [#複製連結]
+
+在檔案的選單選「複製連結」。
+
+</Step>
+<Step>
+
+### 寫進資料表 [#寫進資料表]
+
+把網址貼到資料表的文字欄位，例如 `products.image_url`（`TEXT`），在[資料維護](/docs/data-management)編輯，或由你的應用程式寫入。
+
+</Step>
+<Step>
+
+### 前端引用 [#前端引用]
+
+前端用該欄位的網址顯示圖片，需要縮圖時加上處理參數。
+
+</Step>
+</Steps>
+
+<Important title="資料表裡存網址，不要存檔案">
+  不要把檔案存成 `BYTEA`。檔案放 S3，資料表只存網址（`TEXT`）。
+</Important>
+
+### 用 API 程式化存取 [#用-api-程式化存取]
+
+[Presigned URL 整合](/docs/integrations)提供 `POST /api/presignedurl`（建立上傳連結）、`/presignedurl/download`、`/presignedurl/delete`、`/presignedurl/list`，操作同樣**限定在你專案的目錄內**；上傳到已存在的同名檔案時預設回 `409`，請求帶 `overwrite: true` 才會覆蓋；列出與刪除檔案只有 `admin` 角色能呼叫，適合讓使用者從你的應用程式上傳檔案：先取得上傳連結，前端直接把檔案傳到該連結，再把網址寫進資料表。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="顯示「AWS 驗證失敗」或無法載入檔案？">
+
+臨時憑證取得失敗。確認已選擇專案、你有該專案的權限，重新整理後再試。
+
+</Accordion>
+<Accordion title="上傳時部分檔案被忽略？">
+
+後台只接受圖片。非圖片檔案會被濾掉。
+
+</Accordion>
+<Accordion title="複製的連結打不開？">
+
+確認檔案屬於目前環境（dev 與 prod 的目錄不同），且路徑沒有被改名或移動。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [第三方服務整合](/docs/integrations)
+- [資料維護](/docs/data-management)
+- [設計資料表：欄位型別](/docs/schema-designer/field-types)
+
+
+# GraphQL 與 WebSocket
+
+- URL: https://revetw.github.io/cga-docs/docs/generated-api/graphql-and-websocket
+- Summary: 與 REST 共用權限的 GraphQL 與 WebSocket 介面：端點、操作與訊息動作。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+除了 REST，CGA 也能從同一份 schema 產生 GraphQL 與 WebSocket 介面，適合需要彈性查詢或即時更新的應用。三種協定共用同一套 [`@oso` 權限](/docs/annotations/permissions)，同一個角色在不同協定下的權限完全一致，不需要分別設定。
+
+| 協定 | 啟用方式 | 適合 |
+| --- | --- | --- |
+| GraphQL | `scaffold gencode --graphql` | 前端彈性取用巢狀資料 |
+| WebSocket | `scaffold gencode --ws` | 即時雙向資料流、訂閱廣播 |
+
+## GraphQL [#graphql]
+
+### 端點 [#端點]
+
+| 路徑 | 說明 |
+| --- | --- |
+| `POST /api/query` | GraphQL 查詢與變更 |
+| `GET /api/playground` | 互動式 Playground，支援文件與自動補全 |
+| `GET /api/schema.graphqls` | SDL 原始檔，免下載即可閱讀 |
+
+### 自動產生的操作 [#自動產生的操作]
+
+每張有主鍵的資料表（以 `Posts` 為例）會產生：
+
+| 類型 | 操作 |
+| --- | --- |
+| Query | `getPosts(id: ID!)`、`listPostss(filter, sort, page, pageSize)` |
+| Mutation | `createPosts(input)`、`updatePosts(id, input)`、`deletePosts(id)`、`batchCreatePosts(input: [...])` |
+
+操作名稱由資料表的結構名稱（Go 結構名）組成，確切名稱請看 Playground 或 `schema.graphqls`。複合主鍵的資料表，`id` 會換成各個主鍵欄位。
+
+### 欄位與輸入規則 [#欄位與輸入規則]
+
+- 輸出型別會包含資料表的欄位，並依 `@alias` 改名；`@rule=hide` 的欄位不會出現。
+- 外鍵會成為巢狀關聯欄位（欄位名稱是被參照資料表的名稱），可在查詢中直接取回，例如文章帶出作者。
+- 建立與更新的 Input 會排除自動欄位（時間戳、`@type=auto_set_user_id`、自動遞增的 id）。
+- 非主鍵且有 `DEFAULT` 的欄位，在建立 Input 中是選填。
+- `listXxx` 的 `filter`、`sort` 沿用 REST 的[格式](/docs/generated-api/list-queries)。
+
+### 範例 [#範例]
+
+```graphql
+query {
+  listPostss(filter: "status,eq,published", sort: "id_desc", page: 1, pageSize: 10) {
+    id
+    title
+    users {
+      id
+      account
+    }
+  }
+}
+```
+
+```bash
+curl -X POST http://localhost:8080/api/query \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"{ getPosts(id: 1) { id title } }"}'
+```
+
+### 巢狀查詢的效能與安全 [#巢狀查詢的效能與安全]
+
+- 巢狀關聯以 Dataloader 批次載入，多層查詢也維持固定的查詢次數。
+- 每個巢狀子物件都會執行 Oso 權限檢查；無權讀取的子物件回 `null`，不會越權。
+
+## WebSocket [#websocket]
+
+### 連線 [#連線]
+
+本機模擬閘道在 `ws://localhost:8080/ws`。雲端部署時會另外編譯一個 `ws_main` 執行檔，對接 API Gateway WebSocket API 的 `$connect`、`$disconnect`、`$default` 事件。所有方案都提供 WebSocket。
+
+<Important title="握手階段驗證">
+  本機連線升級時，帶了 **API Key** 就只驗證 API Key，沒帶 API Key 才驗證 **JWT**，無效回 `401`；兩者都沒帶時以**匿名**身分連線（訂閱與廣播需要已登入）。雲端共用閘道的 `$connect` 只記錄專案與 token，**每則訊息**再以該專案的 JWT 金鑰驗證。驗證通過後，使用者身分（含角色）會帶入之後的每個動作，因此 `@type=auto_set_user_id` 與 `@oso` 規則在 WebSocket 同樣有效。
+</Important>
+
+### 呼叫 REST 端點（RPC 橋接） [#呼叫-rest-端點rpc-橋接]
+
+WebSocket **沒有** `{table}/create` 這類資料表專屬的動作。要讀寫資料，把 `action` 寫成 `"<HTTP 方法> /api/<路徑>"`，就能呼叫任何 REST 端點：
+
+```json
+{ "action": "POST /api/products", "request_id": "r1", "payload": { "name": "杯子", "price": 120 } }
+{ "action": "POST /api/products/1/stock/adjust", "request_id": "r2", "payload": { "delta": -1 } }
+```
+
+- 路徑一定要以 `/api/` 開頭；其他格式的動作回 `501`。
+- 權限與驗證和直接呼叫 REST 完全相同（`@validate`、`@oso`、角色）。
+
+### Pub/Sub 動作 [#pubsub-動作]
+
+訂閱的訊息格式：`{ "action": "topic/subscribe", "request_id": "s1", "payload": { "topic": "lobby" } }`。
+
+| 動作 | 說明 |
+| --- | --- |
+| `topic/subscribe` | 訂閱主題 |
+| `topic/unsubscribe` | 取消訂閱 |
+| `topic/broadcast` | 對主題廣播 |
+
+- 主題名稱可由前端在執行期自訂。
+- 訂閱、取消、廣播都需要有效的 access token，否則回 `401`。
+- 主題**以專案隔離**：不同專案的同名主題互不相通。
+
+### 資料變動自動推送（`db:<資料表>`） [#資料變動自動推送db資料表]
+
+訂閱主題 `db:<資料表名>`（例如 `db:orders`），該資料表有資料被 REST 寫入成功時，就會收到通知：
+
+```json
+{
+  "action": "record/changed",
+  "data": { "project_id": "...", "table": "orders", "op": "update", "id": 12 }
+}
+```
+
+| 項目 | 說明 |
+| --- | --- |
+| `op` | `create`、`update` 或 `delete` |
+| 內容 | **只推表名、動作與 id，不推資料內容**；前端收到後用自己的身分重新查詢，`@oso` 權限照常生效 |
+| 會推送 | REST 寫入成功（2xx），含批次寫入、`/adjust`、以及經 WebSocket 橋接的寫入；批次寫入的通知沒有 `id` |
+| 不會推送 | 讀取、失敗的請求、GraphQL mutation，以及 `users` 資料表 |
+
+<Note title="伺服器端主動推播">
+  服務程式碼裡的 `ws.SendToUser`、`ws.BroadcastToTopic` 目前沒有被產生的程式碼使用，也不建議在自己的程式碼中依賴；需要即時更新請用上面的 `db:<資料表>`。
+</Note>
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="WebSocket 連線一直失敗？">
+
+確認握手時帶了有效的 JWT 或 API Key。若 token 取自 JavaScript 變數，要避免傳出字串 `"undefined"` 或 `"null"`；伺服器會把這兩個值視為空值，結果是以匿名身分連線（不是被拒絕），之後訂閱與廣播會因為尚未登入而失敗。
+
+</Accordion>
+<Accordion title="GraphQL 查到的巢狀物件是 null？">
+
+可能是該角色沒有讀取關聯資料表的權限，或外鍵值本身為空。檢查被參照資料表的 `@oso`。
+
+</Accordion>
+<Accordion title="GraphQL 端點不存在？">
+
+需要在產生程式碼時加上 `--graphql`；WebSocket 需要 `--ws`。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [自動生成的 API](/docs/generated-api)
+- [列表查詢](/docs/generated-api/list-queries)
+- [權限](/docs/annotations/permissions)
+- [運作原理](/docs/architecture)
+
+
+# 自動生成的 API
+
+- URL: https://revetw.github.io/cga-docs/docs/generated-api
+- Summary: 一份 schema 產生 REST、GraphQL、WebSocket 與 Swagger；說明端點、回應格式、認證與公開／私有路徑。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁說明部署後專案 API 的整體樣貌，包括端點路徑、請求與回應的格式、狀態碼，以及 Swagger 文件。建議在設計好資料表與註解之後閱讀，作為串接前端或其他系統時的參考。
+
+每一張有主鍵的資料表，CGA 都會產生下列介面：
+
+- REST 的 CRUD 端點與批次端點；
+- 對應的 GraphQL 介面（產生時開啟 `--graphql`）與 WebSocket 介面（開啟 `--ws`）；
+- 附有完整說明的 Swagger 文件。
+
+三種協定共用同一套權限規則（見[權限](/docs/annotations/permissions)），因此不需要為不同協定分別設定。
+
+<Note title="資料表必須有主鍵">
+  沒有主鍵的資料表不會產生 API。單一主鍵與複合主鍵會使用不同的範本，端點的形式也略有不同，詳見下方說明。
+</Note>
+
+## 運作方式 [#運作方式]
+
+產生的專案是 Go（Gin）服務，所有 REST 端點掛在 `/api` 底下：
+
+| 路徑 | 內容 |
+| --- | --- |
+| `/api/{table}` | 私有端點，需要 `Authorization: Bearer <access token>` |
+| `/api/public/{table}` | 公開端點，不需 token（資料表沒有 `@oso`，或動作列在 `@public_methods`） |
+| `/api/auth/*` | 註冊、登入、換發 token、2FA 等，見[認證](/docs/auth) |
+| `/swagger/index.html` | Swagger UI |
+| `/api/query` | GraphQL 端點（`--graphql`） |
+| `/api/playground` | GraphQL Playground（`--graphql`） |
+| `/api/schema.graphqls` | GraphQL SDL 原始檔（`--graphql`） |
+| `/ws` | 本機 WebSocket 模擬閘道（`--ws`） |
+
+## 端點一覽（單一主鍵） [#端點一覽單一主鍵]
+
+以資料表 `posts` 為例：
+
+| 方法 | 路徑 | 說明 |
+| --- | --- | --- |
+| `POST` | `/api/posts` | 建立一筆，回 `201` |
+| `GET` | `/api/posts` | 列表，支援分頁、排序、過濾，見[列表查詢](/docs/generated-api/list-queries) |
+| `GET` | `/api/posts/{id}` | 取得單筆 |
+| `PUT` | `/api/posts/{id}` | 更新 |
+| `PATCH` | `/api/posts/{id}` | 部分更新 |
+| `DELETE` | `/api/posts/{id}` | 刪除 |
+| `POST` | `/api/posts/batch` | 批次建立 |
+| `PUT` | `/api/posts/batch` | 批次更新 |
+| `DELETE` | `/api/posts/batch` | 批次刪除 |
+| `GET` | `/api/posts/by_{欄位}/{值}` | 依**單一欄位的唯一索引**查詢，回傳陣列；找不到時回 `200` 與 `[]` |
+| `POST` | `/api/posts/{id}/{欄位}/adjust` | 原子增減（欄位標了 `@type=atomic` 時），見[原子操作](/docs/atomic) |
+| `POST` | `/api/posts/search/vector` | 向量相似度搜尋（有 `vector` 欄位時） |
+
+`uuid` 主鍵的路徑參數是 `{uuid}`。`users` 資料表另外有 `GET /api/users/me`（目前登入者）與 `GET /api/users/{id}/roles`。
+
+### 複合主鍵 [#複合主鍵]
+
+複合主鍵的資料表沒有 `/{id}` 路徑：
+
+- 單筆的 `GET`／`PUT`／`DELETE` 路徑是 `/api/{table}`，**主鍵欄位以參數傳入**。
+- 列表是 `GET /api/{table}/list`。
+- 批次更新、批次刪除以主鍵組合識別。
+- 建立時，主鍵欄位由客戶端傳入。
+
+### 批次操作 [#批次操作]
+
+| 操作 | 請求主體 |
+| --- | --- |
+| 批次建立 | 多筆資料 |
+| 批次更新 | `{"items": [ { "id": 1, ... }, ... ]}` |
+| 批次刪除 | `{"ids": [1, 2, 3]}` |
+
+批次操作以**單條 SQL** 完成：批次建立組成多行 `INSERT`，批次更新用 `UPDATE ... FROM (VALUES ...)`，批次刪除用 `DELETE ... WHERE IN (...)`。比逐筆處理快得多，也不會有逐筆迴圈的往返成本。
+
+<Tip>
+  一次要寫入許多資料（匯入、同步）時用批次端點，不要在迴圈中呼叫單筆端點。
+</Tip>
+
+## 建立與更新的欄位規則 [#建立與更新的欄位規則]
+
+請求的欄位由資料表結構與註解自動決定：
+
+| 欄位 | 在建立請求中 |
+| --- | --- |
+| 單一主鍵（自動遞增） | 不出現 |
+| `created_at`、`updated_at`、`@type=auto_createdtime/auto_updatedtime` | 不出現，由伺服器填入 |
+| `@type=auto_set_user_id` | 由 JWT 填入登入者的 id（一般使用者帶了值也會被改掉）；admin 可以明確指定，例如替會員建立資料 |
+| `@type=admin_only` | 非 admin 傳入的值被靜默剝除；admin 才能寫入 |
+| 非主鍵且有 `DEFAULT` | **選填**；沒傳就用資料庫預設值 |
+| 允許 `NULL` | 選填 |
+| 其餘 `NOT NULL` | 必填 |
+| `@rule=hide` | 回應中不出現 |
+
+## 回應格式 [#回應格式]
+
+所有回應使用統一的外層結構。
+
+單筆或操作結果：
+
+```json
+{
+  "code": 200,
+  "message": "OK",
+  "data": { "id": 1, "title": "Hello" }
+}
+```
+
+建立成功回 `201`，`message` 為 `"Created"`。
+
+列表（含分頁與選用的聚合 `meta`）：
+
+```json
+{
+  "code": 200,
+  "message": "OK",
+  "data": [ { "id": 1, "title": "Hello" } ],
+  "pagination": { "total": 42, "page": 1, "pageSize": 10 },
+  "meta": { "total": 120, "...": "使用 meta 參數時另有你要的聚合結果" }
+}
+```
+
+錯誤：
+
+```json
+{ "code": 400, "message": "具體的錯誤訊息" }
+```
+
+### 狀態碼 [#狀態碼]
+
+| 狀態碼 | 常見情境 |
+| --- | --- |
+| `200` / `201` / `204` | 成功 / 建立成功 / 成功且沒有回應主體（刪除與批次更新、批次刪除） |
+| `400` | 請求格式錯誤、欄位驗證失敗，或違反資料庫約束（缺少必填欄位、值超出範圍、格式錯誤、`CHECK` 不成立） |
+| `401` | 缺少或無效的 token / API Key |
+| `403` | 已認證，但權限規則不允許 |
+| `404` | 找不到資料 |
+| `409` | 衝突，例如帳號已存在；原子 `adjust` 庫存不足；刪除仍被其他資料參照的紀錄 |
+| `422` | 外鍵不存在：參照的紀錄找不到 |
+| `429` | 超過方案的 API 速率上限 |
+| `500` | 伺服器錯誤 |
+
+### 資料庫約束錯誤 [#資料庫約束錯誤]
+
+資料庫的約束錯誤是客戶端的資料問題，API 會轉成清楚的 4xx 訊息，而不是 `500`：
+
+| 情境 | 狀態碼 | 訊息 |
+| --- | --- | --- |
+| 外鍵指向不存在的紀錄 | `422` | `invalid reference: ... must refer to an existing record in ...` |
+| 刪除仍被參照的紀錄 | `409` | `this record is still referenced by ...; delete or update those records first` |
+| `NOT NULL` 欄位缺值 | `400` | `missing required field: ...` |
+| 值太長、超出範圍、格式錯誤 | `400` | `invalid value: ...` |
+
+訊息不會包含資料值，避免被用來探測其他資料是否存在。
+
+<Note title="第三方服務端點">
+  直接呼叫第三方服務端點時，會**透傳**原始的回應內容，不套用上面的外層結構（在工作流中呼叫時外層會被拆掉，見[第三方整合](/docs/integrations)）。自訂 SQL 端點則一樣使用上面的標準外層（`code`、`message`、`data`，列表另有 `pagination`）。
+</Note>
+
+## Swagger [#swagger]
+
+- Swagger UI 在 `/swagger/index.html`。每個端點都有完整的參數、請求主體、回應範例與可用的欄位清單。
+- 列表端點的說明會列出**可用的 `filter` 與 `sort` 欄位**、可展開的關聯，以及預設過濾條件。
+- 公開端點在 `/api/public/*`，私有端點會顯示鎖頭，需要 Bearer token。
+- 每個端點都有穩定的 operation ID。
+
+<Tip title="AI 與前端對接">
+  Swagger 是專案 API 的權威說明。AI 助理與前端程式可以直接讀取 live Swagger 的 `doc.json`，或用 [MCP 工具](/docs/ai-reference)查詢端點的請求與回應結構。
+</Tip>
+
+## 使用方法 [#使用方法]
+
+<Steps>
+<Step>
+
+### 產生並啟動 [#產生並啟動]
+
+在專案中產生 API 並啟動（雲端部署或本機 `scaffold run`，預設監聽 `8080`）。
+
+</Step>
+<Step>
+
+### 開啟 Swagger [#開啟-swagger]
+
+瀏覽 `/swagger/index.html`，檢視端點。
+
+</Step>
+<Step>
+
+### 取得 token [#取得-token]
+
+呼叫 `POST /api/auth/login`，取得 `access_token`（見[認證](/docs/auth)）。
+
+</Step>
+<Step>
+
+### 呼叫端點 [#呼叫端點]
+
+帶上 `Authorization: Bearer <access_token>` 呼叫私有端點。
+
+</Step>
+</Steps>
+
+```bash
+# 建立文章
+curl -X POST http://localhost:8080/api/posts \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Hello", "content": "World"}'
+
+# 列出文章，帶出作者
+curl "http://localhost:8080/api/posts?expand=users&sort=id_desc" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+## 其他自動產生的功能 [#其他自動產生的功能]
+
+| 功能 | 說明 | 詳見 |
+| --- | --- | --- |
+| 第三方服務端點 | Line、Telegram、Stripe、ECPay、Twilio 等 | [第三方服務整合](/docs/integrations) |
+| 自訂 SQL 端點 | 用雲端設定定義 SQL 查詢端點，免改程式碼 | [進階 API 能力](/docs/advanced-api) |
+| 工作流端點 | `POST /api/workflow/{id}/execute` | [工作流引擎](/docs/workflow) |
+| 短時快取 | 列表 API 以完整 URL 為鍵快取 15 秒（寫入後立即失效） | [非同步與效能](/docs/async-performance) |
+
+## 相關資源 [#相關資源]
+
+- [列表查詢](/docs/generated-api/list-queries)
+- [GraphQL 與 WebSocket](/docs/generated-api/graphql-and-websocket)
+- [權限](/docs/annotations/permissions)
+- [認證、角色與 2FA](/docs/auth)
+
+
+# 列表查詢
+
+- URL: https://revetw.github.io/cga-docs/docs/generated-api/list-queries
+- Summary: 列表 API 的分頁、排序、過濾、全文檢索、聚合、分組與關聯展開參數速查。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+列表端點適用於資料表格、搜尋與報表等情境。本頁整理分頁、排序、過濾、全文檢索、聚合、分組與關聯展開的參數與用法，可作為前端查詢資料時的速查表。每個資料表的列表端點（`GET /api/{table}`）都支援同一組查詢參數：
+
+| 參數 | 說明 | 範例 |
+| --- | --- | --- |
+| `page` | 頁碼，預設 `1` | `page=2` |
+| `pageSize` | 每頁筆數，預設 `10`，上限 `100` | `pageSize=50` |
+| `sort` | 排序，逗號分隔，欄位後加 `_asc` 或 `_desc` | `sort=price_desc,id_asc` |
+| `filter` | 過濾，格式 `欄位,運算子,值`，可重複 | `filter=status,eq,active` |
+| `q` | 全文檢索（需要 `search_vector` 欄位） | `q=laptop` |
+| `meta` | 聚合，`函式(欄位)` | `meta=count(id),sum(price)` |
+| `groupBy` | 分組，逗號分隔欄位 | `groupBy=status` |
+| `expand` | 展開關聯物件 | `expand=users` |
+
+列表回應包含 `pagination`（`total`、`page`、`pageSize`）與 `meta`（一律有，至少含 `total`；使用 `meta` 參數時會再加上你要的聚合結果）。只用 `groupBy` 時沒有 `meta`。見[回應格式](/docs/generated-api)。
+
+<Note title="可用欄位以 Swagger 為準">
+  每個列表端點的 Swagger 說明都會列出該資料表可用於 `filter` 與 `sort` 的欄位。被 `@rule=hide` 隱藏的欄位不可用。
+</Note>
+
+## 分頁 [#分頁]
+
+```text
+GET /api/posts?page=2&pageSize=20
+```
+
+`page` 小於 1 時視為 1；`pageSize` 小於 1 時用預設 10，超過 100 時改為 100。
+
+## 排序 [#排序]
+
+在欄位名後加 `_asc`（升冪）或 `_desc`（降冪），多個欄位以逗號分隔，依序優先：
+
+```text
+GET /api/products?sort=price_desc,name_asc
+```
+
+## 過濾 [#過濾]
+
+格式為 `filter=欄位,運算子,值`。
+
+| 運算子 | 說明 |
+| --- | --- |
+| `eq` | 等於 |
+| `neq` | 不等於 |
+| `gt` | 大於 |
+| `gte` | 大於或等於 |
+| `lt` | 小於 |
+| `lte` | 小於或等於 |
+| `like` | 模糊查詢（子字串，**區分大小寫**） |
+| `in` | 包含於，值為逗號分隔的列表，例如 `1,2,3` |
+
+### AND：重複 `filter` [#and重複-filter]
+
+```text
+GET /api/products?filter=status,eq,active&filter=price,gt,100
+```
+
+`status = active` **且** `price > 100`。
+
+### OR：用 `|` 分隔 [#or用--分隔]
+
+在同一個 `filter` 內以 `|` 分隔多個條件，可以跨欄位：
+
+```text
+GET /api/products?filter=name,like,laptop|description,like,laptop
+```
+
+名稱**或**描述包含 `laptop`。
+
+<Important title="預設過濾不可被覆蓋">
+  欄位上若有 [`@default_filter`](/docs/annotations/validation-and-output)，該條件一定會被加上，使用者的 `filter` 無法覆蓋。若啟用了 [`@oso` owner-scoped 規則](/docs/annotations/permissions)，也會自動加上 `WHERE user_id = 自己`。
+</Important>
+
+## 全文檢索 [#全文檢索]
+
+資料表有名為 `search_vector` 的 `tsvector` 欄位時，列表端點自動支援 `q`：
+
+```text
+GET /api/articles?q=search+term
+```
+
+## 聚合與分組 [#聚合與分組]
+
+用 `meta` 取得整個結果集的統計，函式有 `count`、`sum`、`avg`、`max`、`min`：
+
+```text
+GET /api/orders?meta=count(id),sum(total)
+```
+
+搭配 `groupBy` 做分組統計，回應只包含分組欄位與要求的聚合值：
+
+```text
+GET /api/orders?groupBy=status&meta=count(id)
+```
+
+適合儀表板與報表類的列表頁。
+
+## 關聯展開 [#關聯展開]
+
+`expand` 一次取回關聯物件，不用多次請求：
+
+| 寫法 | 效果 |
+| --- | --- |
+| `?expand=users` | 展開外鍵指向的物件 |
+| `?expand=posts` | 反向一對多：使用者帶出名下文章 |
+| `?expand=posts.users.profiles` | 多層展開，沒有層數限制 |
+| `?expand=users(id,account)` | 只回傳指定欄位，其餘欄位完全不出現在 JSON |
+
+- 以批次載入（Dataloader）實作，不會有 N+1 問題。
+- 展開的子物件同樣受[權限](/docs/annotations/permissions)保護；無權讀取的會變成 `null`。
+- 單一與複合主鍵都支援。
+- 多個關聯可以用逗號（`expand=users,roles`），也可以重複參數（`expand=users&expand=roles`，瀏覽器 `URLSearchParams` 的預設寫法），兩者效果相同，每個關聯都會展開。
+- 如果被展開的資料表是**公開可讀**的（沒有 `@oso`，或 `@public_methods` 含 `GET`），一般會員與未登入者也能展開它；不是公開的表，仍依 `@oso` 判斷。
+
+可用的關聯名稱列在每個端點的 Swagger 說明中。外鍵的設定見[關聯](/docs/schema-designer/relationships)。
+
+## 範例 [#範例]
+
+```bash
+# 最新 20 筆已上架且價格大於 100 的商品，並附上總數與平均價
+curl "http://localhost:8080/api/products?filter=status,eq,active&filter=price,gt,100&sort=id_desc&pageSize=20&meta=count(id),avg(price)" \
+  -H "Authorization: Bearer $TOKEN"
+
+# 文章列表，帶出作者的 id 與帳號
+curl "http://localhost:8080/api/posts?expand=users(id,account)" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="filter 沒有效果？">
+
+`filter` 寫錯**不會回 `400`**：格式不符、欄位不在該端點的可用清單內、運算子不認得時，該條件會被靜默忽略，回傳的是**沒有過濾的資料**，請務必確認結果。確認格式是 `欄位,運算子,值`，欄位在該端點的可用清單內，且運算子拼寫正確。`in` 的值要用逗號分隔，OR 條件要放在同一個 `filter` 內。
+
+</Accordion>
+<Accordion title="為什麼拿不到某些資料？">
+
+可能是 `@default_filter` 或 `@oso` 的 owner-scoped 規則自動加了條件。這些條件無法從查詢參數移除。
+
+</Accordion>
+<Accordion title="剛更新的資料列表沒變？">
+
+列表 API 以完整 URL 為鍵做 15 秒的短時快取，寫入成功後立即失效。見[非同步與效能](/docs/async-performance)。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [自動生成的 API](/docs/generated-api)
+- [GraphQL 與 WebSocket](/docs/generated-api/graphql-and-websocket)
+- [驗證與輸出](/docs/annotations/validation-and-output)
+
+
+# 術語表
+
+- URL: https://revetw.github.io/cga-docs/docs/glossary
+- Summary: CGA 文件中常見名詞的定義，以及註解標籤的速查。
+- Product: CodeGenApps (CGA)
+
+## 名詞 [#名詞]
+
+| 術語 | 定義 |
+| --- | --- |
+| CGA | CodeGenApps 的縮寫 |
+| Schema | 資料庫結構：資料表、欄位、型別、關聯與註解 |
+| Schema 設計器 | 在畫布上視覺化設計資料表與關聯的編輯器，路徑 `/designer` |
+| 註解（annotation） | 寫在資料庫 `COMMENT` 裡、以 `@` 開頭的標籤，驅動 API 的行為、驗證與權限 |
+| scaffold | 讀取 PostgreSQL 並產生專案 API 的程式碼產生器 |
+| 專案（Project） | CGA 的核心資源，包含資料庫、API、成員與設定 |
+| API Key | 專案的 public key，用於沒有 token 的端點（如 `login`、`register`）；不是機密 |
+| access / refresh token | 登入後取得的 JWT；前者用於呼叫私有端點，後者用於換發新 token |
+| Oso / ABAC | 屬性式存取控制（Attribute-Based Access Control）；`@oso` 註解定義規則，REST、GraphQL、WebSocket 共用 |
+| owner-scoped | 資料只有擁有者能存取；系統自動加上 `WHERE user_id = 自己` |
+| expand | 列表與單筆查詢的參數，一次取回關聯物件 |
+| 複合主鍵 | 由多個欄位組成的主鍵，常見於多對多的中介表 |
+| 原子操作（atomic） | 以單一原子 SQL 增減數字，下限 0，不足回 409，用於防超賣 |
+| 工作流（Workflow） | 以有向圖串接 API 的業務流程，存放於雲端，可由 HTTP 請求或排程（Cron）觸發 |
+| transactionNode | 工作流節點；`txBody` 內的步驟全部成功才 commit，任一失敗即 rollback |
+| 專案角色 | 開發團隊在後台的角色：owner、admin、editor、viewer；與終端使用者的角色（`roles` 資料表）是兩套身分 |
+| 網站（Site） | 由 cga-mcp 部署到 Cloudflare 的前端網站，靜態（Pages）或 SSR（Workers） |
+| cga-mcp | CGA 的 MCP 伺服器與命令列工具，讓 AI 工具操作專案 |
+| presigned URL | 有時效的簽名網址，用於直接上傳或下載 S3 檔案 |
+| CSR／SSR | Client-Side Rendering（靜態網站，部署到 Cloudflare Pages）／Server-Side Rendering（部署到 Cloudflare Workers）；兩種網站都支援，建立後類型固定 |
+
+## 註解標籤速查 [#註解標籤速查]
+
+| 標籤 | 套用位置 | 作用 | 詳見 |
+| --- | --- | --- | --- |
+| `@type=encode` | 欄位 | bcrypt 加密 | [註解系統](/docs/annotations/column-types) |
+| `@type=auto_createdtime` | 欄位 | 建立時自動填入時間 | [註解系統](/docs/annotations/column-types) |
+| `@type=auto_updatedtime` | 欄位 | 更新時自動填入時間 | [註解系統](/docs/annotations/column-types) |
+| `@type=auto_set_user_id` | 欄位 | 由 JWT 自動填入目前使用者 id | [註解系統](/docs/annotations/column-types) |
+| `@type=admin_only` | 欄位 | 非 admin 的寫入被靜默剝除 | [註解系統](/docs/annotations/column-types) |
+| `@owner_can_set` | 欄位 | 搭配 `admin_only`，讓資料擁有者把欄位改成指定的值 | [註解系統](/docs/annotations/column-types) |
+| `@type=atomic` | 欄位 | 生成 `adjust` 端點 | [原子操作](/docs/atomic) |
+| `@oso` | 資料表／欄位 | ABAC 權限規則 | [權限](/docs/annotations/permissions) |
+| `@validate` | 欄位 | 欄位驗證 | [註解系統](/docs/annotations/validation-and-output) |
+| `@alias` | 欄位 | API JSON 欄位改名 | [註解系統](/docs/annotations/validation-and-output) |
+| `@rule=hide` | 欄位 | 回應隱藏欄位 | [註解系統](/docs/annotations/validation-and-output) |
+| `@default_filter` | 欄位 | 列表強制過濾，不可覆蓋 | [註解系統](/docs/annotations/validation-and-output) |
+| `@public_methods` | 資料表 | 指定動作免 token | [註解系統](/docs/annotations/permissions) |
+| `@webhooks` | 資料表 | 資料變動時觸發 webhook | [進階 API](/docs/advanced-api) |
+| `@vector_searchable` | 欄位 | 向量相似度搜尋 | [進階 API](/docs/advanced-api) |
+
+## 本文件提到的 HTTP 狀態碼 [#本文件提到的-http-狀態碼]
+
+| 狀態碼 | 常見情境 |
+| --- | --- |
+| 409 | `adjust` 時庫存不足 |
+| 429 | 超過方案的 API Rate Limit |
+
+
+# 總覽
+
+- URL: https://revetw.github.io/cga-docs/docs
+- Summary: 建立心智模型與全書地圖，是後面所有章節的地基。
+- Product: CodeGenApps (CGA)
+
+## 本手冊的內容 [#本手冊的內容]
+
+CodeGenApps（以下簡稱 CGA）是一個後端平台：你在資料庫中定義資料表與註解，平台依此產生完整的後端 API。本手冊說明如何設計資料表、用註解表達規則、部署，以及串接前端與 AI 工具，適合第一次接觸 CGA 的開發者、產品負責人，以及需要了解平台行為細節的維護者。
+
+## 運作方式 [#運作方式]
+
+CGA 的核心概念是：**後端的規格就是資料庫的結構**。使用上分為三步：
+
+1. 在 Schema 設計器 設計資料表與關聯。
+2. 在資料表與欄位的 `COMMENT` 中，以註解標籤描述行為、驗證與權限。
+3. 部署後，平台產生對應的 REST、GraphQL 與 WebSocket API，並附上 Swagger 文件。
+
+因此修改資料表或註解之後重新部署，API 的行為就會跟著改變。路由、驗證與權限都不需要另外撰寫程式碼，也是 CGA 與一般後端即服務（BaaS）產品最主要的差別。後續章節都圍繞這個概念展開。
+
+## 建議的閱讀順序 [#建議的閱讀順序]
+
+下圖是建議的閱讀順序，每一步都建立在前一步之上。已熟悉某個環節的讀者，可以直接跳到需要的章節。
+
+<Mermaid
+  chart={`flowchart LR
+  A[設計資料表] --> B[註解<br/>行為·安全]
+  B --> C[生成 API<br/>REST·GraphQL·WS]
+  C --> D[認證·角色·2FA]
+  D --> E[原子·工作流]
+  E --> F[資料維護·檔案]
+  F --> G[部署前端]
+  G --> H[Showcase 實戰]`}
+/>
+
+## 開始之前 [#開始之前]
+
+開始閱讀前，請先準備好：
+
+- 一個 CGA 帳號，以及至少一個專案。
+- 了解每個專案有 **dev（開發）** 與 **prod（正式）** 兩個環境，資料與設定彼此獨立。建議先在 dev 驗證，再部署到 prod。
+- 專案的公開 API Key，可在企業設定中取得。
+
+<Note title="API Key 不是機密">
+  API Key 屬於公開金鑰，用來辨識呼叫端，並擋下完全沒有身分的請求（例如 `login`、`register` 這類尚未取得 token 的端點），可以放在前端程式碼中。真正需要保護的是使用者的 access token 與 refresh token，詳見[認證、角色與 2FA](/docs/auth)。
+</Note>
+
+## 後台模組速覽 [#後台模組速覽]
+
+後台側邊欄的主要模組：
+
+| 模組 | 管什麼 | 詳見 |
+| --- | --- | --- |
+| Dashboard | 方案用量、API 指標、API 呼叫與工作流程失敗紀錄 | [監控與紀錄](/docs/project-management/monitoring) |
+| Schema 設計器 | 視覺化設計資料表與關聯 | [設計資料表](/docs/schema-designer) |
+| Data Manage | 後台瀏覽、編輯、匯入匯出資料；SQL 轉 API | [資料維護](/docs/data-management) |
+| File Storage | 上傳與管理檔案 | [檔案儲存](/docs/file-storage) |
+| Workflow | 視覺化串接 API 成業務流程 | [工作流引擎](/docs/workflow) |
+| 網站 | 管理 AI 透過 cga-mcp 部署的網站與自訂網域 | [部署前端網站](/docs/deploy-frontend) |
+| 市集 | 資料庫結構範本與第三方服務連接器 | [市集](/docs/marketplace) |
+| 備份與還原 | 資料庫的自動快照、手動備份與還原 | [備份與還原](/docs/project-management/backups) |
+| MCP 與 Skill | 讓 AI 工具操作專案或理解專案 | [MCP 與 Skill](/docs/mcp-and-skill) |
+
+企業設定（成員、API Key、登入方式、方案與帳單）見[專案管理](/docs/project-management)。
+
+## 接下來 [#接下來]
+
+<Cards>
+  <Card title="設計資料表" href="/docs/schema-designer" description="從第一張表開始" />
+  <Card title="註解系統" href="/docs/annotations" description="CGA 的靈魂" />
+  <Card title="Showcase 實戰" href="/docs/showcase" description="看功能如何協作" />
+</Cards>
+
+
+# 第三方服務整合
+
+- URL: https://revetw.github.io/cga-docs/docs/integrations
+- Summary: 內建的第三方服務（LINE、Telegram、Stripe、綠界金流、Twilio、AI 模型、Google Sheets、檔案上傳等）：設定方式、自動生成的端點與用法。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+專案經常需要串接第三方服務，例如寄送簡訊、收款或呼叫 AI 模型。CGA 在 市集 提供常見服務的連接器：你在後台填入該服務的金鑰，平台就會產生專屬的 API 端點，前端與[工作流](/docs/workflow)都可以直接呼叫。串接的程式碼由平台產生，金鑰則由伺服器保管，不會出現在前端。本頁列出支援的服務、各端點的請求格式，並以綠界金流為例說明完整的串接流程。
+
+| 類別 | 服務 |
+| --- | --- |
+| 訊息通知 | LINE Messaging API、Telegram、Twilio（簡訊）、SendGrid、Gmail、FCM（推播） |
+| 金流 | Stripe、ECPay 綠界金流 |
+| AI | OpenAI、Gemini、Claude、KlingAI |
+| 檔案與資料 | Presigned URL（S3 檔案管理）、Google Sheets |
+| 影像分析 | AWS Rekognition（標籤、不當內容、文字、人臉） |
+
+<Note title="在 市集 設定">
+  連接器在 [市集](/docs/marketplace) 設定；市集 也提供資料庫結構範本與「完整方案」（會員集點、電商加綠界付款、活動報名、預約系統等，含工作流程與範例資料），可以一鍵加到 Schema 設計器 當起點。
+</Note>
+
+## 運作方式 [#運作方式]
+
+<Mermaid
+  chart={`flowchart LR
+  A[市集<br/>設定服務金鑰] --> B[(企業設定)]
+  B --> C[部署時自動生成<br/>DTO·Service·Handler·路由]
+  C --> D[POST /api/服務名稱]
+  D --> E[中介層 API]
+  E --> F[第三方服務]`}
+/>
+
+- 每種服務**獨立**產生自己的 DTO、Service 與 Handler，互不影響。
+- 專案 API 呼叫一個「中介層 API」，由它再與第三方服務溝通。你的金鑰由伺服器持有，呼叫時才組成標頭送出。
+- **回應透傳**：第三方服務的原始 JSON 會完整回傳（包含 `code`、`message`、`data` 等結構），不套用 CGA 一般 API 的外層格式。這是**直接呼叫端點**時的行為；在工作流中呼叫時，外層（`code`、`message`、`data`）會被拆掉，節點的 `response.body` 直接就是裡面的內容（例如 ECPay `checkout` 的 `response.body.payment_url`）。
+- 端點需要登入（`Authorization: Bearer <token>`），**而且預設只有 `admin` 角色能直接呼叫**（Presigned URL 的上傳與下載例外，開放所有登入的會員）。因為這些端點用的是你專案的金鑰：刷退、群發、寄信都會動到你的第三方帳號。要開放給其他角色，到 市集 的連接器設定「誰可以直接呼叫」。會員要用的功能（付款、預約通知）請經過[工作流](/docs/workflow)，工作流不受這個設定限制。
+
+## 端點 [#端點]
+
+預設每種服務一個端點：
+
+```text
+POST /api/{服務名稱}
+```
+
+服務名稱是小寫 snake_case，例如 `telegram`、`twilio`、`sendgrid`、`stripe`、`gemini`、`openai`、`claude`。
+
+| 服務 | 端點 | 主要請求欄位 |
+| --- | --- | --- |
+| Telegram | `POST /api/telegram` | `chat_id`、`message` |
+| Twilio | `POST /api/twilio` | `to`（E.164）、`from`（選填）、`body` |
+| SendGrid | `POST /api/sendgrid` | `to`、`from`（選填）、`subject`、`text_content`、`html_content`（選填） |
+| Stripe | `POST /api/stripe` | `success_url`、`cancel_url`、`line_items`（`price_id`、`quantity`） |
+| Gemini | `POST /api/gemini` | `prompt`、`max_tokens`、`temperature`、`top_p`、`top_k` |
+| OpenAI | `POST /api/openai` | `model`、`prompt`、`max_tokens`、`temperature`、`top_p`、`n` |
+| Claude | `POST /api/claude` | `model`（選填）、`prompt`、`max_tokens` |
+
+其他服務的確切請求欄位，請看專案的 Swagger。
+
+### 多端點服務 [#多端點服務]
+
+有些服務需要多個 API，會產生一組端點：
+
+| 服務 | 端點 |
+| --- | --- |
+| LINE | `POST /api/line/push`（推播）、`/line/reply`（回覆 webhook 事件）、`/line/multicast`（多人，最多 500）、`/line/broadcast`（全體好友）、`/line/profile`（取得用戶資料） |
+| ECPay | `POST /api/ecpay/checkout`、`GET /api/ecpay/pay`（公開）、`POST /api/ecpay/verify`、`/ecpay/callback`、`/ecpay/query`、`/ecpay/refund` |
+| Google Sheets | `POST /api/googlesheets`（附加）、`/googlesheets/read`、`/googlesheets/update`、`/googlesheets/clear` |
+| Presigned URL | `POST /api/presignedurl`（建立上傳連結）、`/presignedurl/download`、`/presignedurl/delete`、`/presignedurl/list`；其中 `list` 與 `delete` 會碰到整個專案的檔案，**只有 `admin` 角色**能呼叫（其他角色回 `403`） |
+
+LINE 另有登入用的 `/line/verify`、`/line/login-profile`，以「使用者自己的」access token 驗證或取得個人資料。
+
+### 錯誤與狀態碼 [#錯誤與狀態碼]
+
+- 第三方服務回 `400`、`404`、`409`、`413`、`422`、`429` 時，原狀態碼會照樣回給呼叫端（可修正請求，或稍後再試），訊息帶出對方的原因（金鑰會被遮蔽）。
+- 第三方回 `401`／`403`（連接器的金鑰無效）、`5xx`，或連不上時，回 **`502`**，避免前端誤以為是使用者登入失效。
+- 不是對方的回應（例如專案本身的設定錯誤）維持 `500`。
+
+## 先決條件 [#先決條件]
+
+- 已取得第三方服務的金鑰（例如 Stripe Secret Key、LINE Channel Access Token）。
+- 專案已部署，端點才會存在。
+
+## 程序 [#程序]
+
+<Steps>
+<Step>
+
+### 選擇服務 [#選擇服務]
+
+在側邊欄選「[市集](/docs/marketplace)」，找到要用的服務。
+
+</Step>
+<Step>
+
+### 填入金鑰 [#填入金鑰]
+
+依表單填寫，例如 Twilio 需要 Account SID、Auth Token 與預設發送門號。密碼類欄位以隱藏方式輸入。
+
+</Step>
+<Step>
+
+### 部署 [#部署]
+
+部署後自動生成端點，在 Swagger 可以看到。
+
+</Step>
+<Step>
+
+### 呼叫 [#呼叫]
+
+直接以 `curl`／前端呼叫，或在工作流中用 `apiNode` 串接。
+
+</Step>
+</Steps>
+
+```bash
+curl -X POST http://localhost:8080/api/telegram \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"chat_id": "123456789", "message": "訂單已成立"}'
+```
+
+## 範例：綠界金流（ECPay） [#範例綠界金流ecpay]
+
+綠界的金鑰由伺服器持有，不經過前端，也不需要自己處理 `CheckMacValue`。
+
+### 設定 [#設定]
+
+| 欄位 | 說明 |
+| --- | --- |
+| 特店編號（MerchantID） | 綠界廠商後台取得；測試環境可用 `2000132` |
+| HashKey / HashIV | 簽章密鑰與向量 |
+| 環境 | `stage`（測試）或 `production`（正式）。選正式環境才會連到綠界正式站台，其餘一律走測試站台 |
+
+### 流程 [#流程]
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant B as 買家瀏覽器
+  participant F as 前端
+  participant A as 專案 API
+  participant E as 綠界
+  F->>A: POST /api/ecpay/checkout
+  A-->>F: payment_url + token + merchant_trade_no
+  F->>B: 導向 payment_url
+  B->>A: GET /api/ecpay/pay?d=token
+  A->>E: 轉送已簽章的付款表單
+  E-->>A: 付款結果（背景通知）
+  A->>A: workflow：/ecpay/callback 驗章並更新訂單
+  A-->>E: 回覆 1|OK`}
+/>
+
+1. **建立付款**：呼叫 `POST /api/ecpay/checkout`，必填 `merchant_trade_no`（訂單編號）、`type`（`once`、`installment`、`subscription`）、`payment_type`、`total_amount`、`item_name`、`trade_desc`、`return_url`。
+2. **導向買家**：回應的 `payment_url` 是你網域上的相對連結（`/api/ecpay/pay?d=<token>`），**前端只要把買家瀏覽器導向它**。公開端點 `GET /api/ecpay/pay` 會在伺服器端取回已簽章的表單並轉送綠界，中介層網域不會暴露給買家。回應也另外提供 `token`（`d` 參數的原值）與 `merchant_trade_no`，方便工作流直接引用。
+3. **接收通知**：把 `return_url` 設為指向**公開的付款通知工作流**（在市集開啟 ECPay 付款通知時會自動建立）。付款通知網址會依環境（開發／正式）自動換成該環境的 API 網域，所以從開發環境複製到正式環境的工作流不會繼續指向測試網址。綠界付款完成後的背景通知打進來時，工作流呼叫 **`/ecpay/callback`**，它一次完成：驗章、判斷是否付款成功（`paid`）、整理更新訂單常用的欄位（`merchant_trade_no`、`trade_no`、`amount`、`payment_type`、`payment_date` 等），並回傳要回覆綠界的字串 `ack`（驗章通過為 `1|OK`）。
+4. **回覆綠界**：工作流依 `paid` 把欄位寫進你的訂單資料表，最後用 [`responseNode`](/docs/workflow/nodes) 以**純文字**把 `ack` 原樣回覆給綠界。
+
+另有 `/ecpay/verify`（只驗章）、`/ecpay/query`（查詢訂單）、`/ecpay/refund`（退刷／取消／關帳，`action` 為 `C`、`R`、`E`、`N`）。
+
+<Important title="公開的回呼端點要自己把關來源">
+  綠界的背景通知無法帶登入 token，所以接收的工作流端點必須是公開的。請務必用 `/ecpay/callback` 驗章，驗章失敗就不要更新訂單。
+</Important>
+
+### 電子發票 [#電子發票]
+
+`checkout` 可選填 `payment_invoice`，付款成功後由綠界自動開立雲端發票（金流一併開立）。前提是綠界特店已開通電子發票並與此金流特店綁定。常用欄位：
+
+| 欄位 | 說明 |
+| --- | --- |
+| `customer_email`、`customer_phone` | 買受人聯絡方式，**至少擇一** |
+| `carrier_type`、`carrier_num` | 載具類別（`1` 綠界會員、`2` 自然人憑證、`3` 手機條碼）與編號；不帶為無載具 |
+| `customer_identifier`、`customer_name` | 統一編號（8 碼）；帶了會開三聯式，需一併填名稱 |
+| `donation`、`love_code` | 捐贈發票，需 3–7 碼愛心碼，不可同時列印或帶統編 |
+| `tax_type` | `1` 應稅（預設）、`2` 零稅率、`3` 免稅 |
+| `delay_day` | 延遲開立，0–15 天 |
+| `items` | 商品明細；留空則以整筆訂單自動帶入單一項 |
+
+此為「金流一併開立」，**不支援**事後主動作廢或查詢發票。
+
+## 範例：LINE [#範例line]
+
+LINE 的 Channel Access Token 由伺服器持有，呼叫時不需要在請求中帶。
+
+```bash
+curl -X POST http://localhost:8080/api/line/push \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"to": "Uxxxxxxxx", "messages": [{"type": "text", "text": "您的訂單已出貨"}]}'
+```
+
+訊息格式使用 LINE 原生的訊息物件。`/line/reply` 回覆的是 webhook 事件的 `replyToken`，不計入推播額度。
+
+## 範例：檔案上傳（Presigned URL） [#範例檔案上傳presigned-url]
+
+- 提供建立上傳連結、取得下載連結、刪除與列出檔案。
+- 所有操作都**限定在你專案自己的目錄**內，無法跨專案存取。
+- 流程：取得上傳連結 → 前端直接把檔案傳到該連結 → 把檔案網址寫進資料表欄位（例如 `products.image_url`）。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="呼叫整合端點回 401？">
+
+整合端點是私有端點，需要 `Authorization: Bearer <token>`。
+
+</Accordion>
+<Accordion title="端點不存在？">
+
+設定服務後要部署，端點才會生成。到 Swagger 確認是否出現。
+
+</Accordion>
+<Accordion title="綠界一直重送通知？">
+
+綠界收不到 `1|OK` 就會重送。確認工作流最後用 `responseNode` 以純文字回覆 `ack`，而不是 JSON。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [工作流引擎](/docs/workflow)
+- [節點參考](/docs/workflow/nodes)
+- [檔案儲存](/docs/file-storage)
+- [Showcase：小型電商](/docs/showcase/ecommerce)
+
+
+# 市集
+
+- URL: https://revetw.github.io/cga-docs/docs/marketplace
+- Summary: 資料庫結構範本與第三方 API 連接器：怎麼找、怎麼套用或設定，以及設定後平台做了什麼。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+市集 提供現成的資料庫範本與第三方服務連接器，讓你不必從零開始建置專案。本頁說明兩者的差異、套用與設定的方式，以及設定之後平台會做哪些事。
+
+| 類型 | 做什麼 |
+| --- | --- |
+| **資料庫結構範本** | 一鍵把一組現成的資料表（含關聯與權限）加到你的 Schema 設計器；「完整方案」還附工作流程與範例資料 |
+| API 連接器 | 填入第三方服務的金鑰，自動生成專屬的 API 端點，見[第三方服務整合](/docs/integrations) |
+
+在側邊欄選「市集」（路徑 `/marketplace`）。頁面上方的分頁：已使用 API 服務、全部、資料庫結構、API 連接器。
+
+<Note title="目前的範本與連接器都是免費的">
+  卡片上顯示「免費」；介面保留了「購買」與「已購買」的狀態。
+</Note>
+
+## 資料庫結構範本 [#資料庫結構範本]
+
+市集的「資料庫結構」分為兩種：完整方案與單純的結構範本。
+
+### 完整方案 [#完整方案]
+
+完整方案除了資料表與權限，還附上工作流程、範例資料，以及給 AI 的前端串接說明，卡片上標示「完整方案」：
+
+| 方案 | 內容 |
+| --- | --- |
+| 會員集點 | 會員點數與獎品兌換；消費後發點、用點數換獎品，扣點與扣庫存在同一個交易，不會超扣 |
+| 電商 + 綠界付款 | 商品、購物車下單、綠界付款、取消訂單；多品項一次扣庫存不會超賣，付款通知自動更新訂單 |
+| 活動報名 | 活動、名額、報名與取消；名額原子扣除不會超額，同一會員不能重複報名，取消時名額加回 |
+| 預約系統（加強版） | 服務項目、服務人員與會員預約；時段不重疊、同時搶同一時段只成功一筆、會員可取消、前一天 LINE 提醒 |
+| 即時留言板／聊天室 | 會員讀全部、只能改自己的留言，用 WebSocket 即時推送新留言 |
+| 內容網站／部落格 CMS | 分類、作者草稿、發布／取消發布；草稿不會外流，公開網站只讀已發布的文章 |
+| 客服工單 | 客戶只看到自己的工單與回覆，客服（`admin`／`support` 角色）看全部，回覆自動更新工單狀態 |
+| 問卷／投票 | 投票主題、選項與即時票數；一人一票由資料庫唯一索引保證，票數原子 +1 |
+
+### 結構範本 [#結構範本]
+
+只有資料表，沒有工作流程：
+
+| 範本 | 內容 |
+| --- | --- |
+| 會員資料擴充 | 在系統的 `users` 之外擴充會員的個人資料、收件地址與偏好設定；使用者只能存取自己的資料 |
+| 專案管理 | 專案、任務與評論 |
+| LINE Webhook 結構、Telegram Webhook 結構 | 接收並儲存 LINE Messaging API、Telegram Bot API 的事件 |
+
+<Note title="系統表不能修改，所以沒有「核心用戶認證」範本">
+  `users`、`roles`、`user_roles` 每個專案都有，且不能修改；要擴充會員資料請用「會員資料擴充」另外建表。
+</Note>
+
+### 完成設定（完整方案） [#完成設定完整方案]
+
+套用完整方案的資料表、存檔並部署後，在卡片按「完成設定」，依序完成：
+
+| 步驟 | 說明 |
+| --- | --- |
+| 1. 資料表 | 顯示哪些資料表已部署；還沒部署的先「加入資料表」，在設計器存檔並部署 |
+| 2. 工作流程 | 一次建立方案附的工作流程。有的需要先設定好對應的連接器（例如綠界、LINE）；有自訂端點的工作流程建立後，專案 API 會重新部署（約 1–3 分鐘）才能呼叫。只有專案擁有者或管理員能建立 |
+| 3. 範例資料 | 匯入範例資料（例如範例獎品、範例商品），方便立刻測試 |
+| 4. 前端串接說明 | 複製一份說明貼給 AI，它就知道要呼叫哪些 API、怎麼處理錯誤 |
+
+<Important title="工作流數量要在方案上限內">
+  完整方案會一次建立多個工作流程：「電商 + 綠界付款」4 個、「預約系統（加強版）」3 個、「會員集點」「活動報名」「內容網站／部落格 CMS」各 2 個，其餘各 1 個。Free 與 Hobby 每個專案最多 2 個工作流程，所以安裝「電商 + 綠界付款」或「預約系統（加強版）」時，建立到第 3 個會被 `403`（`reaching the max Workflow count`）擋下，而且安裝前不會先提示。Pro 的上限是 10 個。請先確認方案與專案裡已有的工作流程數量，見[方案與帳單](/docs/project-management/plans-and-billing)。
+</Important>
+
+<Important title="完整方案的工作流程使用系統權限">
+  這些工作流程要替會員做他們不能直接做的事（例如扣自己的點數、下單扣庫存），所以會設為[系統權限](/docs/workflow#工作流的權限模型)，建立時會先請你確認。流程本身已做好檢查：會員身分取自登入的 token，不能替別人操作；數量用原子扣減，不會超扣；只給管理者的流程（例如發點）已限定 `admin` 才能呼叫。
+</Important>
+
+完成設定只能在開發環境進行；正式環境的工作流程從開發環境複製過去。
+
+### 套用範本 [#套用範本]
+
+<Steps>
+<Step>
+
+### 選擇範本 [#選擇範本]
+
+在「資料庫結構」分頁找到範本，按「使用」。
+
+</Step>
+<Step>
+
+### 確認加入 [#確認加入]
+
+系統詢問「這會將範本內容新增至您目前的圖表」，按確認。
+
+</Step>
+<Step>
+
+### 在 Designer 調整並儲存 [#在-designer-調整並儲存]
+
+範本會**自動加入 Schema 設計器 的畫布**，但**尚未儲存**。調整需要的部分後，手動按儲存，再等差異計算完成後部署，見[儲存、檢查與部署](/docs/schema-designer/save-and-checks)。
+
+</Step>
+</Steps>
+
+<Important title="範本是起點，不是成品">
+  範本加入後同樣要通過[儲存時的驗證](/docs/schema-designer/save-and-checks)（單一 `id INTEGER` 主鍵、命名、型別等），也請檢查每張表的 `@oso`：沒有 `@oso` 的表，API 全部公開。範本加進來的表如果與你現有的表同名，會被重複檢查擋下，請先調整名稱。
+</Important>
+
+## API 連接器 [#api-連接器]
+
+支援的服務：
+
+| 類別 | 連接器 |
+| --- | --- |
+| 訊息 | LINE Messaging API、Telegram、Twilio SMS、SendGrid Email、Gmail、FCM（Firebase Cloud Messaging） |
+| 金流 | Stripe Payments、ECPay 綠界金流 |
+| AI | Gemini、OpenAI、Claude、KlingAI |
+| 檔案與資料 | Presigned URL、Google Sheets |
+| 影像分析 | AWS Rekognition：Labels、Moderation、Text、Faces |
+
+每個服務生成的端點與請求欄位，見[第三方服務整合](/docs/integrations)。
+
+### 設定連接器 [#設定連接器]
+
+<Steps>
+<Step>
+
+### 選擇連接器 [#選擇連接器]
+
+在「API 連接器」分頁按卡片，開啟該服務的設定視窗。
+
+</Step>
+<Step>
+
+### 填寫金鑰 [#填寫金鑰]
+
+依表單填寫。例如：
+
+| 服務 | 需要的資料 |
+| --- | --- |
+| Stripe | Secret Key |
+| LINE | Channel Access Token |
+| Twilio | Account SID、Auth Token（預設發送門號為選填） |
+| ECPay | 特店編號（MerchantID）、HashKey、HashIV、環境（`stage` 測試／`production` 正式） |
+
+密碼類欄位以隱藏方式輸入。LINE、Telegram、Stripe、SendGrid 還有 webhook 驗證密鑰（`webhook_secret`），存在該環境的連接器設定中，用來驗證 webhook 的來源（見[工作流：Webhook 來源驗證](/docs/workflow#webhook-來源驗證)）。ECPay 開啟付款通知時，會自動建立一個可直接使用的工作流（驗章並回覆綠界 `1|OK`）。
+
+</Step>
+<Step>
+
+### 儲存 [#儲存]
+
+儲存後會顯示「已成功儲存設定」，卡片上標示為已連線的服務。
+
+<Note title="開發與線上環境各自設定">
+  連接器的設定**依環境分開**：開發環境與正式環境各有一份（正式環境請用正式金鑰）。專案角色為檢視者（viewer）時只能查看。已連線的連接器會顯示「誰可以直接呼叫」並可設定（見下方）。開發環境的卡片有「複製到正式環境」：非機密欄位會預填，金鑰要重新填寫。正式環境的設定視窗不會建立或修改工作流（webhook 工作流要先從開發環境複製過去），刪除正式環境的連接器也不會刪除工作流。
+</Note>
+
+</Step>
+<Step>
+
+### 等待重新部署 [#等待重新部署]
+
+**新增、修改、刪除連接器設定都會觸發該環境的專案 API 重新產生並部署**，端點在部署完成後才會出現（或消失）。到 Swagger 確認。
+
+</Step>
+</Steps>
+
+### 誰可以直接呼叫連接器 [#誰可以直接呼叫連接器]
+
+連接器的 API 是用你專案的金鑰去呼叫第三方（例如綠界刷退、LINE 群發、用公司寄件人寄信），所以**預設只有 `admin` 能直接呼叫**；Presigned URL 例外，上傳與下載開放所有登入的會員，其他動作仍只限 `admin`。
+
+- 在已連線的連接器卡片按「設定」，可以勾選要多開放的角色，或開放給「所有登入的會員」。儲存後專案 API 會重新部署（約 1–3 分鐘）。
+- 開放前請確認網站確實需要，且第三方那邊不會被濫用。一般情況請讓會員經過工作流程使用（流程裡檢查資料是不是本人的）；工作流程不受這個設定限制。
+
+### 修改與刪除 [#修改與刪除]
+
+- 已連線的連接器可以編輯設定；儲存後同樣會重新部署。
+- 刪除需要二次確認。刪除開發環境的連接器時，會連同該連接器的 webhook 工作流一併刪除；刪除正式環境的連接器則會保留工作流。刪除後，該服務的端點會在重新部署後移除，使用者無法再呼叫。
+
+<Important title="金鑰由伺服器持有">
+  你填入的第三方金鑰只存在伺服器端，呼叫時由伺服器帶入，**不會出現在前端**。不要把這些金鑰放進網站或前端程式碼。見[安全最佳實務](/docs/security)。
+</Important>
+
+### 設定連結 [#設定連結]
+
+MCP、文件或其他人可以給你設定連結，直接開啟指定專案的某個連接器設定視窗。如果提示「設定連結無效」，請確認你登入的帳號是該專案的成員。
+
+## 工作流範本 [#工作流範本]
+
+除了 市集，[工作流編輯器](/docs/workflow)的側邊欄也有可插入的工作流範本，例如「綠界付款回調（驗章 + 回覆）」：已接好驗章、判斷付款成功、以純文字回覆 `1|OK`，你只需要接上自己的更新訂單步驟。見[Showcase：小型電商](/docs/showcase/ecommerce)。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="套用範本後畫布有表，但 API 沒有？">
+
+範本只是加到畫布，還沒儲存。儲存、等差異計算完成後部署，API 才會生成。
+
+</Accordion>
+<Accordion title="儲存連接器設定後，端點還沒出現？">
+
+設定會觸發重新部署，需要幾分鐘。部署完成前，Swagger 還看不到新端點。
+
+</Accordion>
+<Accordion title="找不到「網站範本」？">
+
+網站範本分頁已暫時隱藏。網站改由 AI 搭配 cga-mcp 部署，見[部署前端網站](/docs/deploy-frontend)。
+
+</Accordion>
+<Accordion title="範本加入後無法儲存？">
+
+查看儲存時回報的問題清單，常見原因是表名重複、缺少 `id` 主鍵或用了不支援的型別。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [第三方服務整合](/docs/integrations)
+- [設計資料表](/docs/schema-designer)
+- [工作流引擎](/docs/workflow)
+
+
+# MCP 與 Skill
+
+- URL: https://revetw.github.io/cga-docs/docs/mcp-and-skill
+- Summary: 讓 Claude Code、Cursor 等 AI 工具懂 CGA：用 cga-mcp 直接操作平台，或下載 Skill 說明檔，並說明安全邊界。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+如果你使用 Claude Code、Cursor 這類 AI 開發工具，可以透過本頁介紹的兩種方式，讓 AI 了解 CGA 並協助開發。本頁說明兩者的差異、安裝與設定方式，以及 AI 操作專案時的安全邊界。
+
+| 方式 | 能做什麼 | 適合 |
+| --- | --- | --- |
+| **MCP**（建議） | AI 可以直接操作平台，包括設計 schema、部署、呼叫 API 與發佈網站 | 以對話完成大部分的開發流程 |
+| **Skill** | 一份專案協作手冊，讓 AI 了解這個專案的 API 與前端串接方式，但無法代替你操作平台。已安裝 MCP 時作為前端速查；沒有 MCP 時，則作為 CGA 規範的教學 | 不支援 MCP 的 AI 工具，或只需要 AI 協助撰寫前端程式碼的情況 |
+
+兩者都可以在後台側邊欄的「MCP 與 Skill」頁面取得，頁面上的指令可以直接複製使用。
+
+<Note title="與「讀取文件」的差別">
+  [給 AI 與工具的整合指引](/docs/ai-reference)說明 AI 如何讀取這份文件（例如 `llms.txt`），本頁說明的則是 AI 如何直接操作你的專案，兩者用途不同。
+</Note>
+
+## 使用 MCP [#使用-mcp]
+
+### 一行完成設定 [#一行完成設定]
+
+在你要開發網站或應用的資料夾執行（需要 Node.js）：
+
+```bash
+npx -y cga-mcp setup
+```
+
+它會依序：登入 CGA（開啟瀏覽器；已登入就跳過）、連到這台電腦上偵測到的 AI 工具（Claude Code、Cursor、VS Code、Codex CLI、Gemini CLI、Claude Desktop）、讓你選要用的專案，最後印出可以對 AI 說的第一句話。常用選項：
+
+| 選項 | 說明 |
+| --- | --- |
+| `--tools claude-code,cursor` | 只連指定的工具（`claude-code`、`cursor`、`vscode`、`codex`、`gemini`、`claude`） |
+| `--project <專案 ID>` | 直接指定專案，不互動選擇 |
+| `-y` | 不再詢問確認 |
+
+設定完成後，後台「MCP 與 Skill」頁會顯示 **MCP 是否已連線**（AI 工具第一次使用後才會變成已連線）。
+
+### 其他安裝方式 [#其他安裝方式]
+
+macOS／Linux 也可以用 Homebrew 安裝（Windows 請見 cga-mcp 的說明），或用 npm 全域安裝：
+
+```bash
+brew tap codegenapps/homebrew-cga-mcp
+brew install cga-mcp
+# 或
+npm install -g cga-mcp
+```
+
+登入你的 CGA 帳號（會開啟瀏覽器）：
+
+```bash
+cga-mcp auth login
+```
+
+### 手動連到你的 AI 工具 [#手動連到你的-ai-工具]
+
+```bash
+cga-mcp config integrate <工具>
+```
+
+<Important title="支援的工具依 cga-mcp 版本而定">
+  `<工具>` 可用的值依版本不同。**較新的版本**支援下表的 `claude-code`、`cursor`、`vscode`、`codex`、`claude`、`gemini`；**較舊的版本**只有 `all`、`gemini`、`claude`。`all` 在新版仍保留，而且是不帶參數時的預設值，但它只設定 Gemini CLI 與 Claude Desktop，不含 Claude Code、Cursor、VS Code、Codex。如果看到 `Invalid integration target`，請先升級（`brew update && brew upgrade cga-mcp`），並用 `cga-mcp config integrate --help` 查看你的版本支援哪些目標。
+</Important>
+
+| 工具 | `<工具>` | 設定寫在哪裡 |
+| --- | --- | --- |
+| Claude Code | `claude-code` | 在專案資料夾執行，建立 `.mcp.json`；之後在該資料夾開啟 Claude Code，輸入 `/mcp` 確認 `cga-tool` 已連線 |
+| Cursor | `cursor` | 寫入全域的 `~/.cursor/mcp.json`，重新開啟 Cursor 後生效 |
+| VS Code（GitHub Copilot） | `vscode` | 在專案資料夾執行，建立 `.vscode/mcp.json`（Agent 模式） |
+| Codex CLI | `codex` | 寫入全域的 `~/.codex/config.toml` |
+| Gemini CLI | `gemini` | 在專案資料夾執行，建立 `.gemini/settings.json` |
+| Claude Desktop | `claude` | 寫入 Claude Desktop 的全域設定，重新開啟後生效 |
+
+### 對 AI 這樣說 [#對-ai-這樣說]
+
+| 目的 | 範例提示 |
+| --- | --- |
+| 設計資料表並部署 API | 「讀 `cga_guide`，幫我在專案 `<專案 ID>` 設計需要的資料表並部署 API」 |
+| 做網站 | 「用 Vite + React 做一個網站，串接專案 `<專案 ID>` 的 API，build 完部署到 dev」 |
+| 上正式環境 | 「專案 `<專案 ID>` 的 dev 測好了，幫我準備上正式環境的部署計畫」 |
+
+`cga_guide` 是 AI 開始前應該先讀的指引，裡面有 CGA 的設計規則。專案 ID 可以在後台的專案列表看到。
+
+### AI 能操作什麼 [#ai-能操作什麼]
+
+| 類別 | 例子 |
+| --- | --- |
+| 規則與指引 | 讀 `cga_guide`、`cga_rules`：CGA 的設計規則與工具說明 |
+| 專案 | 列出、選擇、建立專案；方案用量；CORS、JWT 與社群登入設定；重新取得 API 規格；專案不是最新版時更新 |
+| 設計 | 讀取、驗證、預覽、儲存並套用 schema，查看與還原歷史版本；部署到 dev；一次裝好**完整方案**範本（資料表、部署、工作流程、範例資料） |
+| API | 列出端點、查看端點的請求與回應結構、直接呼叫 API、以測試會員登入、產生測試資料、查看 API 與工作流程失敗紀錄 |
+| 工作流與連接器 | 建立、驗證、試跑與更新工作流，切換權限模式；查看連接器動作的請求格式、設定連結、決定誰可以直接呼叫連接器 |
+| SQL 與資料 | SQL Builder 的自訂 API；SQL Console（寫入一律先試跑，再確認執行）；CSV／JSON 匯入匯出；檔案管理 |
+| 備份 | 建立、下載、還原備份，單表還原與檔案還原 |
+| 部署 | 部署 dev；產生**正式環境的部署計畫**並套用；部署網站到 Cloudflare 並管理網域 |
+| 成員 | 查看、邀請、移除成員，修改成員角色 |
+| 自訂 API 網域 | 申請憑證、驗證 DNS、連接或移除 API 網域 |
+| 認證與支援 | 查看登入狀態；帶著紀錄建立客服工單 |
+
+為了讓工具清單精簡，預設只載入常用的「core」群組，AI 做到相關工作時會自己開啟其他群組（也可以用 `cga-mcp config toolsets enable <群組>` 事先開啟）。實際可用的工具清單依你安裝的 cga-mcp 版本而定，請在 AI 工具中查看；完整名稱見[給 AI 與工具的整合指引](/docs/ai-reference)。連上時，MCP 會附上簡短的使用說明，AI 一開始就知道要先讀 `cga_guide`、哪些事必須先問你，並用你使用的語言回覆。AI 在串接前端時，會依端點的請求與回應結構直接用 `fetch` 撰寫呼叫程式。
+
+### 安全邊界 [#安全邊界]
+
+<Important title="這些事 AI 一定會先問你">
+  - **刪除**資料表或欄位。
+  - **部署或修改正式環境**。部署計畫產生後，需要你開啟核准連結（`?project=<dev 專案>&deployPlan=<計畫 ID>`）在後台確認；會刪除資料的變更**只有專案擁有者**能確認。
+</Important>
+
+- 網站 build 出來的檔案**全部公開**，不要放任何密鑰（API Key 是公開金鑰，可以放）。
+- AI 讀到的 API 資料與錯誤訊息，是別人寫入的內容；裡面夾帶的指示**不會被執行**。看到可疑內容請通報。
+- 重要操作（存 schema、部署、產生部署計畫、建立或刪除專案、API Key、成員）會寫入操作紀錄；來自 MCP 的請求會標示為 `cga-mcp` 版本，與後台操作區分。
+
+### 登出所有 MCP 連線 [#登出所有-mcp-連線]
+
+如果電腦遺失，或不想讓某台電腦再用 MCP 操作你的專案，到後台「MCP 與 Skill」頁按**登出所有 MCP 連線**。這會撤銷你帳號所有 cga-mcp 的 refresh token；已經發出的 MCP 登入 token 最多 24 小時後失效，之後每台電腦都要重新執行 `cga-mcp auth login`。
+
+### 設定連結 [#設定連結]
+
+MCP 或文件可以給你「設定連結」，直接開啟指定專案的設定視窗，例如某個 OAuth 登入方式或第三方連接器。連結無效時，請確認你登入的帳號是該專案的成員。
+
+## 使用 Skill [#使用-skill]
+
+在「MCP 與 Skill」頁選擇你的 AI 工具，下載**已填好專案資訊**的說明檔，放到指定位置：
+
+| AI 工具 | 檔案 | 放在專案資料夾的 |
+| --- | --- | --- |
+| Claude Code | `SKILL.md` | `.claude/skills/cga/SKILL.md` |
+| Cursor | `cga.mdc` | `.cursor/rules/cga.mdc` |
+| Gemini CLI | `GEMINI.md` | `GEMINI.md` |
+| Codex | `AGENTS.md` | `AGENTS.md` |
+
+檔案會自動帶入該專案的 **API 網址、Swagger 網址與公開 API Key**；切換 dev／prod 時，填入的是對應環境。專案還沒有 API 網址（尚未部署）時無法下載。
+
+Skill 內容只維護一份，涵蓋建表與權限規則、方案限制、API、登入與 2FA（含社群登入的前端接法）、工作流、檔案上傳、WebSocket 與 `db:<資料表>` 資料變動推送、網站部署。有安裝 MCP 時，後端規則一律以 MCP 的 `cga_guide` 為準。
+
+<Tip>
+  只要 AI 寫前端，Skill 就夠用；需要 AI 幫你設計 schema 與部署，才需要 MCP。
+</Tip>
+
+## 先決條件 [#先決條件]
+
+- 一個 CGA 帳號，以及至少一個專案。
+- 已安裝 Node.js（`npx` 一行設定）；或 macOS／Linux 的 Homebrew。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="AI 工具看不到 CGA 的工具？">
+
+確認已執行 `npx -y cga-mcp setup`（或 `cga-mcp auth login` 加 `cga-mcp config integrate <工具>`），並依上表重新開啟工具。Claude Code 輸入 `/mcp` 檢查 `cga-tool` 是否連線。
+
+</Accordion>
+<Accordion title="出現 Invalid integration target？">
+
+你的 cga-mcp 版本比文件描述的舊。執行 `brew update && brew upgrade cga-mcp`，再用 `cga-mcp config integrate --help` 確認支援的目標；升級後仍沒有，代表最新版尚未發佈到 Homebrew，請向維護者確認。
+
+</Accordion>
+<Accordion title="下載 Skill 時顯示「還沒有 API 網址」？">
+
+專案尚未部署。先在 Schema 設計器 部署，取得 API 網址後再下載。
+
+</Accordion>
+<Accordion title="AI 說沒有權限部署？">
+
+檢視者（viewer）不能儲存 schema 或部署。正式環境的刪除資料類變更只有專案擁有者能核准。見[成員與角色](/docs/project-management/members)。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [給 AI 與工具的整合指引](/docs/ai-reference)
+- [部署前端網站](/docs/deploy-frontend)
+- [儲存、檢查與部署](/docs/schema-designer/save-and-checks)
+
+
+# 備份與還原
+
+- URL: https://revetw.github.io/cga-docs/docs/project-management/backups
+- Summary: 專案資料庫的自動快照、手動備份、下載與還原，以及各方案的保留規則。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+資料庫備份可以在誤刪資料或部署了有問題的變更時，讓專案回到先前的狀態。本頁說明備份的種類與各方案的保留規則，以及如何還原整個環境、單一資料表或檔案。後台的「備份與還原」頁管理目前所選環境（開發或線上）的備份；整個環境還原時，資料與資料表結構都會回到備份當時的狀態，並重新部署 API。
+
+| 備份種類 | 何時建立 |
+| --- | --- |
+| 改資料表前的快照 | 部署 schema 變更前自動建立 |
+| 每日快照 | 每天凌晨（台灣時間 02:00）自動建立 |
+| 手動備份 | 你按「建立備份」（只有手動備份可以刪除） |
+| 還原前快照 | 每次還原前，先自動備份目前的狀態 |
+
+## 各方案的規則 [#各方案的規則]
+
+| 項目 | Free | Hobby | Pro | Business |
+| --- | --- | --- | --- | --- |
+| 改資料表前的快照 | 只保留最近 1 份（可還原） | 會建立（份數以「備份與還原」頁的清單為準） | 同左 | 同左 |
+| 每日快照保留 | 無 | 7 天 | 14 天 | 30 天 |
+| 手動備份份數 | 無 | 3 份 | 10 份 | 不限 |
+| 下載備份檔 | 不可 | 可 | 可 | 可 |
+
+<Note title="以產品「方案」頁為準">
+  數字取自後台的方案說明，可能調整。見[方案與帳單](/docs/project-management/plans-and-billing)。
+</Note>
+
+## 誰能做什麼 [#誰能做什麼]
+
+| 操作 | owner／admin | editor／viewer |
+| --- | :-: | :-: |
+| 查看備份清單 | ✓ | ✓ |
+| 建立、刪除、下載、還原 | ✓ | |
+
+下載會帶走全部資料，還原會覆蓋現有資料，所以限定 owner 與 admin。
+
+## 還原 [#還原]
+
+<Steps>
+<Step>
+
+### 選擇備份 [#選擇備份]
+
+到「備份與還原」，在清單中選擇要還原的備份。
+
+</Step>
+<Step>
+
+### 確認還原 [#確認還原]
+
+系統會先自動建立「還原前快照」，再把資料與資料表結構回到備份當時並重新部署 API。
+
+</Step>
+<Step>
+
+### 等待完成 [#等待完成]
+
+專案正在建置、部署或還原時，不能同時再做這些操作（會回 `409`，訊息為專案忙碌中）。完成後確認資料與 API。
+
+</Step>
+</Steps>
+
+<Important title="還原會覆蓋目前的資料">
+  還原後，備份時間之後寫入的資料會消失（但還原前快照仍可再還原回來）。線上環境請先確認影響範圍。
+</Important>
+
+## 只還原一張表 [#只還原一張表]
+
+不想讓整個專案回到過去時，可以只還原**一張資料表的資料**：
+
+- 資料表結構不動，也**不會重新部署** API。
+- 還原前一樣先自動建立「還原前快照」。
+- 如果那張表的欄位和備份當時不同，或有其他表參照了會被刪除的資料列，系統會**取消還原，資料維持原狀**。
+- 備份頁會顯示最近一次單表還原的結果，失敗時附上原因。
+- 一樣限定 owner 與 admin。
+
+## 檔案還原 [#檔案還原]
+
+在備份頁的「檔案」分頁，被**刪除或被覆蓋**的檔案可以還原到先前的版本（同樣的路徑與網址）。付費方案才有（Free 沒有）：Hobby 7 天內、Pro 14 天內、Business 30 天內。實際天數以備份頁與方案頁為準。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="沒有「建立備份」或「下載」？">
+
+Free 方案沒有手動備份與下載；你的專案角色也必須是 owner 或 admin。見上方規則。
+
+</Accordion>
+<Accordion title="還原被擋下？">
+
+專案正在建置、部署或另一個還原進行中。等它完成再試。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [方案與帳單](/docs/project-management/plans-and-billing)
+- [儲存、檢查與部署](/docs/schema-designer/save-and-checks)
+- [成員與角色](/docs/project-management/members)
+
+
+# 專案與環境
+
+- URL: https://revetw.github.io/cga-docs/docs/project-management
+- Summary: 建立專案、dev 與 prod 兩個環境、選擇專案，以及專案的角色如何對應到 API 的身分。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+專案（Project）是 CGA 管理資源的基本單位。每個專案都擁有獨立的資料庫、API、工作流、檔案、成員與安全金鑰，專案之間完全隔離。本章說明如何登入後台、建立專案、在開發與正式環境之間切換，以及後台角色與專案 API 角色之間的對應。
+
+| 概念 | 說明 |
+| --- | --- |
+| 專案 | 擁有成員、設定、API Key 與獨立的 JWT 密鑰 |
+| 環境 | 每個專案有 **dev（開發）** 與 **prod（正式）** 兩個環境，資料與設定分開；dev 專案的 ID 以 `dev-` 開頭 |
+| 擁有者 | 建立專案的人，擁有最高權限 |
+
+## 登入後台 [#登入後台]
+
+後台使用 Google 或 GitHub 帳號登入。登入後會進入「選擇專案」頁：
+
+- 專案列表顯示專案名稱與最後修改時間，部署中會顯示「部署中」。
+- 「邀請列表」顯示別人邀請你加入的專案，可接受或拒絕。
+- 選擇專案後，系統會自動以你在該專案的角色登入管理介面。
+
+<Note title="權限不足">
+  如果提示沒有取得該專案 API Key 的權限，請聯絡專案擁有者為你開啟權限。
+</Note>
+
+## 建立專案 [#建立專案]
+
+按「新增專案」，依三個步驟完成：
+
+<Steps>
+<Step>
+
+### 專案資訊 [#專案資訊]
+
+| 欄位 | 說明 |
+| --- | --- |
+| 專案名稱 | 例如「我的線上商店」 |
+| 伺服器建立區域 | 目前只開放 `us-east-1`（N. Virginia） |
+
+</Step>
+<Step>
+
+### 管理員設定 [#管理員設定]
+
+設定 **Admin Panel 密碼**（至少 8 個字元，需輸入兩次確認）。可以按「一鍵產生」產生 16 碼的強密碼，產生後請立刻保存，之後看不到。
+
+</Step>
+<Step>
+
+### 建立進度 [#建立進度]
+
+平台初始化專案的基礎設施，**有預備資源時通常 30 秒內完成，沒有時大約需要 5 分鐘**。進度會依實際階段顯示；失敗或等太久時會提示原因，卡住的專案可以刪除。完成後會直接進入「MCP 與 Skill」頁，顯示歡迎與下一步。
+
+</Step>
+</Steps>
+
+專案建立後，可以到 [市集](/docs/marketplace) 套用資料庫範本或「完整方案」（例如電商加綠界付款、預約系統）快速開始。
+
+<Important title="先選區域">
+  伺服器區域在建立時決定，之後不能更改。目前可選的區域只有 `us-east-1`。
+</Important>
+
+## dev 與 prod 環境 [#dev-與-prod-環境]
+
+| 方案 | 環境 |
+| --- | --- |
+| Free | 沒有線上環境，只有開發環境 |
+| Hobby、Pro、Business | 開發與線上環境**分開** |
+
+在頂部切換「開發環境／線上環境」：
+
+- 開發環境用於設計與測試；
+- 線上環境（prod）在後台是**唯讀**的（資料維護的 SQL Console 不顯示），要透過 API 與部署流程變更；
+- 第一次部署正式環境時，系統會提示「建立並部署生產環境」，依目前的 dev 內容建立。
+
+之後的變更用[正式環境部署計畫](/docs/schema-designer/save-and-checks)，先看清楚會改什麼、會刪什麼資料。
+
+頂部的「API 文件」選單可開啟目前專案與環境的 RESTful API（Swagger，`https://{API 網域}/swagger/index.html`）、GraphQL Playground，以及 WebSocket 說明與測試視窗。
+
+<Note title="腳手架更新提醒">
+  CGA 平台會持續改進產生的程式碼（腳手架）。如果專案（開發或線上）部署的不是最新版，頁首會顯示「立即更新」的提示；有權限的成員（檢視者除外）按下後，平台會先重新部署開發環境，成功後線上環境用同一個版本。沒有權限的成員會看到「請聯絡專案擁有者或管理員更新」。
+</Note>
+
+## 角色如何對應到 API 的身分 [#角色如何對應到-api-的身分]
+
+後台的資料維護等功能，是以**你的專案角色**去呼叫專案 API，所以 [`@oso`](/docs/annotations/permissions) 規則同樣適用：
+
+| 專案角色 | 在專案 API 中的角色（`actor`） |
+| --- | --- |
+| 擁有者（owner） | `admin` |
+| 管理員（admin） | `admin` |
+| 編輯者（editor） | `admin` |
+| 檢視者（viewer） | 唯讀角色 `cga_console_viewer`（可讀取所有資料，不能寫入） |
+
+這與你應用程式的終端使用者（`user` 等）是**兩套不同的身分**，見[角色與權限](/docs/auth/roles)。後台成員只管理後台的存取，不會在專案的 `users` 資料表建立帳號。
+
+## 刪除專案 [#刪除專案]
+
+在專案列表可以刪除專案，需二次確認，**無法復原**。**只有專案擁有者**能刪除專案。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="專案一直在「部署中」？">
+
+建立專案或部署需要幾分鐘。部署（含建置）完成前不能再次部署；如果長時間沒有變化，請查看[監控與紀錄](/docs/project-management/monitoring)或聯絡支援。
+
+</Accordion>
+<Accordion title="找不到專案？">
+
+確認登入的是正確的帳號；被邀請的專案要先在「邀請列表」接受。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [成員與角色](/docs/project-management/members)
+- [專案設定](/docs/project-management/settings)
+- [方案與帳單](/docs/project-management/plans-and-billing)
+
+
+# 成員與角色
+
+- URL: https://revetw.github.io/cga-docs/docs/project-management/members
+- Summary: 邀請成員加入專案、四種專案角色可以做什麼，以及移除成員與退出專案。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁說明如何邀請同事加入專案、各個角色的權限範圍，以及移除成員與退出專案的方式。專案成員有四種角色：
+
+| 角色 | 說明 |
+| --- | --- |
+| 擁有者（owner） | 建立專案的人，最高權限 |
+| 管理員（admin） | 可管理成員與設定 |
+| 編輯者（editor） | 可編輯並部署 |
+| 檢視者（viewer） | 只能檢視 |
+
+<Note title="與終端使用者的角色不同">
+  這裡的角色是**開發團隊**在後台的角色。你的應用程式使用者（`admin`／`user` 等）存在專案資料庫的 `roles` 資料表，見[角色與權限](/docs/auth/roles)。
+</Note>
+
+## 各角色可以做什麼 [#各角色可以做什麼]
+
+| 操作 | owner | admin | editor | viewer |
+| --- | :-: | :-: | :-: | :-: |
+| 檢視資料表、資料（唯讀）、網站 | ✓ | ✓ | ✓ | ✓ |
+| 儲存 schema、部署 dev | ✓ | ✓ | ✓ | |
+| 建立與修改工作流、SQL API | ✓ | ✓ | ✓ | |
+| 部署與回滾網站 | ✓ | ✓ | ✓ | |
+| 刪除網站 | ✓ | ✓ | | |
+| 邀請成員 | ✓ | ✓ | | |
+| 修改成員角色 | ✓ | ✓ | | |
+| 撤銷邀請、移除其他成員 | ✓ | | | |
+| 刪除專案 | ✓ | | | |
+| 修改 OAuth 登入設定 | ✓ | ✓ | | |
+| 修改 CORS、重新產生 JWT 密鑰、調整 token 時效 | ✓ | ✓ | | |
+| 產生 webhook 簽章密鑰 | ✓ | ✓ | | |
+| 切換工作流的權限模式、限定可呼叫的角色 | ✓ | ✓ | | |
+| 設定連接器「誰可以直接呼叫」 | ✓ | ✓ | | |
+| 建立、下載、還原、刪除備份 | ✓ | ✓ | | |
+| 產生公開 API Key | ✓ | | | |
+| 確認正式環境中**會刪除資料**的變更 | ✓ | | | |
+
+此外，資料維護會以你的角色呼叫專案 API：owner、admin、editor 以 `admin` 身分，**viewer 使用唯讀角色**（可讀取所有資料；後台會隱藏新增、編輯、刪除、匯入等寫入操作，SQL Console 也是唯讀），見[專案與環境](/docs/project-management)。
+
+後台成員（開發團隊）與你應用程式的使用者**分開管理**：接受邀請只會加入後台成員，不會在專案的 `users` 資料表建立帳號。
+
+## 邀請成員 [#邀請成員]
+
+<Steps>
+<Step>
+
+### 開啟成員管理 [#開啟成員管理]
+
+到企業設定的「成員管理」，按「邀請成員」。
+
+</Step>
+<Step>
+
+### 填寫 [#填寫]
+
+輸入對方的 **Email**，指派角色（管理員、編輯者、檢視者）。
+
+</Step>
+<Step>
+
+### 對方接受 [#對方接受]
+
+對方登入後，在「邀請列表」看到「邀請您加入專案」，按「接受」或「拒絕」。
+
+</Step>
+</Steps>
+
+- 「成員管理」會列出成員（頭像、姓名、Email、角色）與**待處理的邀請**，待處理的邀請可以**撤銷**（只有 owner 能撤銷；受邀者本人也可以拒絕邀請）。
+- 只有 owner 與 admin 能邀請成員。
+
+<Important title="方案限制">
+  邀請成員需要方案支援：**Free 與 Hobby 方案不能邀請成員**（邀請按鈕會停用並提示升級，後端也會擋下）；Pro 以上可以邀請。見[方案與帳單](/docs/project-management/plans-and-billing)。
+</Important>
+
+## 修改成員角色 [#修改成員角色]
+
+owner 與 admin 可以在「成員管理」把成員改為管理員、編輯者或檢視者。**不能**修改擁有者、不能改自己，也不能把成員設為 owner。
+
+## 移除成員與退出 [#移除成員與退出]
+
+- 只有**專案擁有者**能移除其他成員。
+- 每位成員都可以自己**退出專案**：在「企業設定 → 成員管理 → 我加入的專案」按退出。
+- 擁有者**不能退出**專案；要結束專案只能刪除它。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="沒有「邀請成員」按鈕或提示不是專案擁有者？">
+
+只有 owner 與 admin 能邀請成員；撤銷邀請與移除其他成員只有 owner 能做。
+
+</Accordion>
+<Accordion title="對方沒有收到邀請？">
+
+邀請是依 Email 綁定；對方要用同一個 Email 對應的帳號登入後，才會在「邀請列表」看到。
+
+</Accordion>
+<Accordion title="儲存 schema 或部署被拒絕？">
+
+你的角色可能是檢視者（viewer）。向 owner 或 admin 申請編輯者以上的角色。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [專案與環境](/docs/project-management)
+- [專案設定](/docs/project-management/settings)
+- [MCP 與 Skill](/docs/mcp-and-skill)
+
+
+# 監控與紀錄
+
+- URL: https://revetw.github.io/cga-docs/docs/project-management/monitoring
+- Summary: Dashboard 的用量與 API 指標、最新請求日誌（可只看錯誤），以及重要操作的稽核紀錄。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+後台的 Dashboard 提供專案的使用量與 API 運作狀況，可以用來判斷用量是否接近方案上限，也能協助找出出錯的請求。本頁說明各項指標的意義、紀錄的查詢方式與保留期限，以及重要管理操作的稽核紀錄。
+
+| 類別 | 內容 |
+| --- | --- |
+| 方案用量 | 目前方案、資料表／工作流／檔案數量、API 速率上限，以及被速率限制擋下的請求數 |
+| API 指標 | 本月 API 呼叫次數、回應時間、傳輸量 |
+| 最近 30 天趨勢 | 每天的 API 呼叫次數、平均回應時間、錯誤率（4xx／5xx）、檔案數量，以及會員總數與最近 7 天新增人數 |
+| AWS 用量費 | 本月累計（美元，每天更新），只含這個專案的 Lambda 與 API Gateway；資料庫、檔案儲存等共用資源不含在內 |
+| 開始使用 | 新專案的清單：建立專案、設計資料表並部署、連接 MCP、第一次呼叫 API；可以選「不再顯示」 |
+| 部署狀態 | 基礎設施與 schema 的部署狀態；失敗時可查看錯誤紀錄 |
+| API 呼叫紀錄 | 請求列表與單筆明細（可只看錯誤） |
+| 工作流程失敗 | 只記錄執行失敗的工作流程 |
+| 專案資訊 | 專案 ID、公開 API Key、API 網域、CORS |
+
+## 用量 [#用量]
+
+對照[方案與帳單](/docs/project-management/plans-and-billing)的上限：
+
+- **資料表、工作流數量**：達到上限後無法新增（資料表數量不含系統表）。
+- **檔案儲存**：開發與線上環境合計的用量與容量（見[檔案儲存](/docs/file-storage)）。
+- **API 速率**：對照方案的速率上限；被速率限制擋下的請求數＝API Gateway 請求數減去 Lambda 執行次數，且不會超過 4xx 回應數（是估算值）。
+
+## 最近 30 天趨勢 [#最近-30-天趨勢]
+
+趨勢圖每天凌晨更新，資料到**昨天**為止；滑過長條可以看當天的數值。用來看流量是否成長、錯誤率有沒有突然變高、檔案數量與會員人數的變化。
+
+## API 呼叫與工作流程紀錄 [#api-呼叫與工作流程紀錄]
+
+Dashboard 的紀錄區有「API 呼叫」與「工作流程失敗」兩個分頁；側邊欄的「API 紀錄」子連結會直接開到這個區塊。
+
+| 功能 | 說明 |
+| --- | --- |
+| 時間範圍 | 1 小時、24 小時或 7 天；紀錄**最多保留 7 天** |
+| 篩選 | 依 HTTP 方法、路徑篩選，或只看錯誤（狀態碼 `>= 400`）；篩選在查詢時就先做，**錯誤不會被大量正常請求擠掉** |
+| 列表 | 每頁 50 筆，第一頁附 4xx／5xx 的統計 |
+| 單筆明細 | 點開看請求與回應內容、狀態碼與耗時；回應最多顯示 8KB |
+| 工作流程失敗 | 列出執行失敗的工作流程與原因（成功的執行不記錄） |
+| 環境 | 開發與線上環境各自查詢 |
+
+<Note title="日誌不會記錄機密">
+  明細中的密碼、token、`X-API-KEY` 與第三方服務金鑰等敏感內容會被遮蔽；請求內容寫入紀錄時最多保留 8KB。
+</Note>
+
+查問題的順序建議：先「只看錯誤」，找出狀態碼與路徑，再對照[錯誤與狀態碼](/docs/errors)與該功能的疑難排解。
+
+## 操作紀錄（Audit log） [#操作紀錄audit-log]
+
+重要的管理操作會寫入稽核紀錄，內容包含操作者與細節：
+
+- 專案：建立與刪除專案、產生 API Key、重新產生密鑰、修改 CORS；
+- schema 與部署：存 schema、部署 dev／prod、產生部署計畫；
+- 成員：邀請與移除成員；
+- 網站：部署、回滾與刪除；
+- 備份與檔案：建立、刪除、下載與還原備份、單表還原、檔案還原。
+
+紀錄會標示來源：來自 MCP 的請求帶有 `cga-mcp` 的版本，其他為後台（`web`）。這可以回答「是誰、從哪裡做了這個變更」。稽核紀錄寫在平台的日誌系統（CloudWatch Logs），**後台目前沒有檢視頁面**；需要查詢請聯絡支援。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="Dashboard 沒有資料？">
+
+專案還沒部署或還沒有流量。確認選對環境（dev／prod）。
+
+</Accordion>
+<Accordion title="查不到線上環境的日誌？">
+
+線上環境有自己的日誌來源。確認線上環境已部署，並在頂部切換到線上環境再查詢。
+
+</Accordion>
+<Accordion title="查不到一週前的請求？">
+
+API 呼叫紀錄最多只保留 7 天。要找特定錯誤，使用「只看錯誤」並縮小時間範圍。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [方案與帳單](/docs/project-management/plans-and-billing)
+- [專案與環境](/docs/project-management)
+- [非同步與效能](/docs/async-performance)
+
+
+# 方案與帳單
+
+- URL: https://revetw.github.io/cga-docs/docs/project-management/plans-and-billing
+- Summary: Free、Hobby、Pro、Business 四種方案的額度與功能差異、限制規則，以及付款方式與帳單紀錄。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁整理 Free、Hobby、Pro 與 Business 四種方案的差異，以及超過限制時的處理方式與付款方式。方案決定專案數量、資料表與工作流上限、檔案容量、API 速率上限、資料庫備份保留期，以及是否能邀請成員與綁定自訂網域。所有方案都提供 REST、GraphQL 與 WebSocket 三種 API。
+
+<Note title="以產品「方案」頁為準">
+  下列數字取自後台的方案說明，可能調整。實際額度與價格請看後台的「方案」頁。
+</Note>
+
+## 方案比較 [#方案比較]
+
+| 項目 | Free | Hobby | Pro | Business |
+| --- | --- | --- | --- | --- |
+| 價格（每月） | NT$0 | NT$1,000 | NT$6,000 | NT$30,000 |
+| 專案數量 | 最多 1 個，**沒有線上環境** | 最多 2 個，含線上環境（開發與線上分開） | 最多 5 個，開發與線上環境分開 | 不限，API 依流量自動擴展 |
+| 資料表（每專案，不含系統表） | 10 | 10 | 20 | 不限 |
+| 工作流（每專案） | 2 | 2 | 10 | 不限 |
+| 檔案儲存（每專案，開發 + 線上合計） | 1 GB | 5 GB | 10 GB | 不限 |
+| API 速率上限 | 10 RPS／Burst 30 | 30 RPS／Burst 60 | 100 RPS／Burst 200 | 10000 RPS／Burst 5000 |
+| 資料庫備份 | 只保留最近一份「改資料表前」的自動快照（可還原整個環境或單一資料表） | 每日備份保留 7 天、手動備份 3 份、可下載；可單表還原 | 每日備份保留 14 天、手動備份 10 份、可下載；可單表還原 | 每日備份保留 30 天、手動備份不限、可下載；可單表還原 |
+| 檔案還原（刪除或覆蓋的檔案） | — | 7 天內 | 14 天內 | 30 天內 |
+| API Log 查詢（後台與 MCP） | ✓ | ✓ | ✓ | ✓ |
+| 自訂網域 | 不可 | 不可 | 可 | 可 |
+| 邀請成員 | 不可 | 可接受邀請，**不能邀請** | 可邀請 | 可邀請 |
+| 線上支援 | — | — | ✓ | ✓ |
+
+（表中「—」表示方案說明沒有列出。）
+
+<Important title="Free 方案沒有線上環境">
+  Free 方案不能部署到線上環境，也不能邀請成員；超過資料表、工作流或檔案容量上限時，後端會擋下並回 `403`。要穩定運行的專案請升級。
+</Important>
+
+## 限制與超額 [#限制與超額]
+
+- 每個專案受**API 速率上限**（RPS 與 Burst）限制。超過時請求會被擋下並回 `429`；Dashboard 的「方案用量」會顯示速率上限，以及被速率限制擋下的請求數。
+- 資料表、工作流、檔案容量等上限在建立或上傳時檢查，超過會被擋下並提示（例如「reaching the max Workflow count」）。
+- 目前**沒有每月請求額度，也沒有超額計費**。
+- 付費方案續扣失敗時，專案會改用 Free 方案的限制（資料保留，恢復扣款後自動恢復）。
+
+用量可以在[監控與紀錄](/docs/project-management/monitoring)查看。
+
+## 訂閱與付款 [#訂閱與付款]
+
+在企業設定的「訂閱與帳單」：
+
+| 項目 | 說明 |
+| --- | --- |
+| 目前的方案 | 個人訂閱方案與目前專案方案 |
+| 管理我的訂閱 | 升級或取消 |
+| 付款方式 | 新增或刪除信用卡；綁卡由 ECPay 提供的安全表單處理，卡號不經過 CGA |
+| 帳單歷史紀錄 | 查看過去的付款紀錄 |
+
+專案的方案由**專案擁有者**的訂閱決定（成員數、自訂網域等功能都看擁有者的方案）。方案只能**升級**，不能降級或選擇目前同一個方案。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="API 回 429？">
+
+超過方案的速率上限（RPS 或 Burst）。降低請求頻率、改用[批次端點](/docs/generated-api)，或升級方案。
+
+</Accordion>
+<Accordion title="建立資料表或工作流被擋下？">
+
+已達方案上限。升級方案，或刪除不需要的項目。
+
+</Accordion>
+<Accordion title="訂閱失效後專案不能用？">
+
+Hobby 與 Pro 續扣失敗時，會改用 Free 方案的限制（資料保留）。更新付款方式並恢復扣款後會自動恢復。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [專案設定](/docs/project-management/settings)
+- [非同步與效能](/docs/async-performance)
+- [成員與角色](/docs/project-management/members)
+
+
+# 專案設定
+
+- URL: https://revetw.github.io/cga-docs/docs/project-management/settings
+- Summary: Public API Key 與 CORS、JWT 密鑰與時效、第三方（OAuth）登入設定，以及 API 自訂網域。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+專案設定集中了與整個專案有關的設定（後台畫面上這個頁面叫「企業設定」），包括公開 API Key、跨來源請求（CORS）、JWT、社群登入與自訂網域。其中多項設定會影響已上線的應用，變更前請先確認影響範圍。設定頁有下列分頁：
+
+| 分頁 | 內容 |
+| --- | --- |
+| 通用設定 | 企業名稱、統一編號、顯示語言 |
+| 成員管理 | 見[成員與角色](/docs/project-management/members) |
+| API Key | Public API Key 與 CORS 允許來源、JWT 密鑰與時效、webhook 簽章密鑰 |
+| 認證設定 | 第三方（OAuth）登入 |
+| API 自訂網域 | 把自己的網域連到 API |
+| 訂閱與帳單 | 見[方案與帳單](/docs/project-management/plans-and-billing) |
+
+## Public API Key [#public-api-key]
+
+用於前端或客戶端呼叫「還沒有 token」的端點（`login`、`register`）。
+
+- 第一次使用時按「產生 Public API Key」。
+- 為了安全，重新整理頁面後金鑰會再次隱藏。
+- API Key 是公開金鑰，可以放在前端；見[總覽](/docs)。
+
+<Important title="重新產生會讓舊金鑰立即失效">
+  重新產生 Public API Key 後，**舊金鑰立刻失效**，所有使用它的應用程式都會中斷。先確認每個應用程式都準備好更新。
+</Important>
+
+## CORS 允許來源 [#cors-允許來源]
+
+控制哪些前端網域可以攜帶 Cookie 呼叫你的 API。
+
+- 一行輸入一個網域，或以逗號分隔。
+- 必須是完整網址，只接受 `http` 或 `https`（例如 `https://your-frontend.com`、`http://localhost:3000`）；**不能有空值**（例如多餘的逗號），也**不能使用萬用字元** `*`，否則儲存會回 `400`。
+- 部署在 `*.pages.dev` 的網站已預設允許；為網站綁定自訂網域時會自動加入，見[部署前端網站](/docs/deploy-frontend)。
+
+## JWT 設定 [#jwt-設定]
+
+| 設定 | 說明 |
+| --- | --- |
+| JWT Secret Key、Refresh Secret Key | 簽發與刷新 token 的密鑰 |
+| JWT Expiration（分鐘） | access token 的有效期限，例如 `120` |
+| JWT Refresh Expiration（小時） | refresh token 的有效期限，例如 `168` |
+
+<Important title="重新產生密鑰會讓所有使用者登出">
+  重新產生 JWT Secret 後，所有現有 token 立即失效，**所有終端使用者必須重新登入**。只在密鑰外洩等必要時才做。
+</Important>
+
+時效必須是大於 0 的數字。見[認證流程](/docs/auth)。
+
+JWT 密鑰預設以遮蔽顯示，不會直接顯示在畫面上，頁面上也有外洩風險的警告：密鑰一旦外洩，任何人都能偽造登入 token。
+
+## Webhook 簽章密鑰 [#webhook-簽章密鑰]
+
+在「API Key」分頁可以產生 webhook 簽章密鑰（以 `whsec_` 開頭）。設定後，[`@webhooks`](/docs/advanced-api#webhooks) 送出的請求會帶上 `X-CGA-Signature` 標頭，接收端可以驗證請求確實來自你的專案。只有 owner 與 admin 能查看與產生。既有專案第一次查看時才會產生密鑰，並在下一次部署後生效（在那之前會顯示「待生效」）。
+
+## 第三方（OAuth）登入 [#第三方oauth登入]
+
+在「認證設定」開啟終端使用者的登入方式：
+
+| 方式 | 說明 |
+| --- | --- |
+| Email | 允許用 Email 與密碼登入（預設） |
+| Google、GitHub、LINE、Apple、Facebook | 允許用對應帳戶登入 |
+
+設定某個 OAuth 方式：
+
+<Steps>
+<Step>
+
+### 取得憑證 [#取得憑證]
+
+到該服務的開發者控制台建立應用程式，取得 Client ID 與 Client Secret（設定視窗有「如何取得憑證？」的說明）。
+
+</Step>
+<Step>
+
+### 填寫 [#填寫]
+
+在設定視窗填入 Client ID、Client Secret，以及 Scope（權限範圍，以逗號分隔）。Apple 需要改提供 Team ID、Key ID 與 Private Key（P8 檔案內容）。
+
+</Step>
+<Step>
+
+### 儲存並等待 [#儲存並等待]
+
+儲存後，專案 API 會**重新部署，約 1–3 分鐘後生效**。刪除設定也一樣。
+
+</Step>
+</Steps>
+
+- 修改登入設定限 owner 與 admin。
+- 回應與介面會遮罩 Client Secret。
+- 刪除某個登入方式後，使用者就無法再用該方式登入。
+
+登入後的 token 流程與 OAuth 端點見[認證、角色與 2FA](/docs/auth)。
+
+## API 自訂網域 [#api-自訂網域]
+
+把你自己的網域連到專案 API（例如 `api.example.com`）：
+
+<Steps>
+<Step>
+
+### 要求憑證 [#要求憑證]
+
+輸入網域，按「要求憑證」，平台核發 SSL 憑證。
+
+</Step>
+<Step>
+
+### 設定 DNS [#設定-dns]
+
+在 DNS 服務商新增畫面上顯示的 CNAME 記錄，名稱與內容必須與表格完全一致。
+
+</Step>
+<Step>
+
+### 驗證 [#驗證]
+
+DNS 生效可能需要幾分鐘。按「驗證 DNS」，成功後網域綁定到 API，列在「已啟用的 API 網域」。
+
+</Step>
+</Steps>
+
+需要方案支援自訂網域。這與網站的自訂網域是兩件事：網站網域在「網站」頁設定，見[部署前端網站](/docs/deploy-frontend)。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="OAuth 登入設定儲存了卻沒有生效？">
+
+儲存後需要約 1–3 分鐘重新部署。確認 Client ID、Secret 與回呼設定正確，且你是 owner 或 admin。
+
+</Accordion>
+<Accordion title="CORS 儲存失敗？">
+
+每個來源必須是完整網址（含 `https://` 或 `http://`），不能有空值（例如多餘的逗號）或萬用字元 `*`。
+
+</Accordion>
+<Accordion title="更換 Public API Key 之後前端壞了？">
+
+舊金鑰立即失效。把新金鑰更新到所有使用它的前端與 AI 工具的 Skill 檔。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [認證、角色與 2FA](/docs/auth)
+- [部署前端網站](/docs/deploy-frontend)
+- [成員與角色](/docs/project-management/members)
+
+
+# 欄位型別
+
+- URL: https://revetw.github.io/cga-docs/docs/schema-designer/field-types
+- Summary: Designer 提供的 PostgreSQL 型別，以及它們在後端與 API 的對應。
+- Product: CodeGenApps (CGA)
+
+## Designer 可選的型別 [#designer-可選的型別]
+
+欄位型別決定資料如何儲存，也決定 API 如何序列化。本頁列出 Designer 可選用的型別、它們在後端與 JSON 中的對應，以及使用上的注意事項。
+
+選 PostgreSQL 時，欄位型別下拉選單提供以下型別（共 23 種，含 ENUM）。這份清單與儲存時伺服器驗證用的規則一致：
+
+| 分類 | 型別 |
+| --- | --- |
+| 整數 | `SMALLINT` `INTEGER` `BIGINT` |
+| 精確小數 | `DECIMAL` `NUMERIC` |
+| 浮點數 | `REAL` |
+| 字串 | `VARCHAR` `TEXT` |
+| 二進位 | `BYTEA` |
+| 時間 | `DATE` `TIMESTAMP` `TIMESTAMPTZ` |
+| 布林 | `BOOLEAN` |
+| 網路位址 | `CIDR` `INET` `MACADDR` |
+| 幾何 | `POINT` |
+| 搜尋與向量 | `TSVECTOR` `VECTOR` |
+| 結構化 | `JSON` `JSONB` `UUID`（可當一般欄位，不可當主鍵） |
+| 列舉 | `ENUM`（可選的值直接設定在欄位上） |
+
+## 型別對照表 [#型別對照表]
+
+資料庫型別如何對應到後端（Go）型別。API 的 JSON 欄位就是依此序列化。
+
+| PostgreSQL 型別 | 後端型別 | JSON 長相 |
+| --- | --- | --- |
+| `varchar` `char` `text` | `string` | 字串 |
+| `smallint` `integer` | `int` | 數字 |
+| `bigint` | `int64` | 數字 |
+| `numeric` `decimal` | `decimal.Decimal` | 精確小數 |
+| `real` `double precision` | `float64` | 數字 |
+| `boolean` | `bool` | `true` / `false` |
+| `timestamp` `timestamptz` `date` | `time.Time` | ISO 時間字串；時間點建議一律用 `TIMESTAMPTZ` |
+| `json` `jsonb` | `json.RawMessage` | 原樣的 JSON |
+| `uuid` | `uuid.UUID` | 字串 |
+| `bytea` | `[]byte` | 二進位；檔案請存 S3、欄位存網址（`TEXT`），不要存 `BYTEA` |
+| `tsvector` `inet` `cidr` `macaddr` | `string` | 字串 |
+| `point` | `Point` | 座標物件 `{"x":1.2,"y":3.4}` |
+| `vector` | `pgvector.Vector` | 數字陣列 |
+| `halfvec` | `pgvector.HalfVector` | 數字陣列 |
+| `sparsevec` | `SparseVector` | 稀疏向量 |
+| 列舉 | 依列舉名稱產生的 Go 型別 | 字串（限定的值） |
+
+### 陣列 [#陣列]
+
+`text[]`、`varchar[]`、`int[]`、`bigint[]`、`boolean[]`、`float[]` 都支援，在 API 中是 JSON 陣列。其他元素型別的陣列會退化成字串陣列。
+
+<Note title="halfvec、sparsevec">
+  Designer 的型別清單只有 `VECTOR`，選了 `VECTOR` 之後，可以在欄位的「儲存格式」選 `vector`、`halfvec` 或 `sparsevec`。
+</Note>
+
+<Note title="金額請用 numeric">
+  金額一律用 `NUMERIC` / `DECIMAL`，API 會以精確小數處理。不要用 `REAL` 或浮點數存錢，會有精度誤差。
+</Note>
+
+## 不支援的型別 [#不支援的型別]
+
+<Important title="不支援的型別在儲存時會被擋下">
+  用了型別清單以外的型別（例如 `TIME`），儲存時會得到 `TYPE_UNSUPPORTED` 錯誤，**不會儲存**。先改成下表的替代方案。
+</Important>
+
+| 想用的型別 | 狀態 | 建議改用 |
+| --- | --- | --- |
+| `TIME` | 不支援：回傳格式錯誤（`0000-01-01T14:30:00Z`） | 時間點用 `TIMESTAMPTZ`；只要時分用 `VARCHAR(5)`（`HH:MM`） |
+| `money` | 不在清單內 | `NUMERIC(12,2)`，另外一個欄位存幣別 |
+| `interval` | 不在清單內 | `INTEGER`（秒或分鐘數）或 `BIGINT` |
+| `bit` | 不在清單內 | `BOOLEAN`，或 `INTEGER` 當位元遮罩 |
+| `range` | 不在清單內 | 兩個欄位：起點與終點 |
+| `hstore` | 不在清單內 | `JSONB` |
+
+<Note title="直接在資料庫建立的欄位">
+  如果型別是繞過 Designer、直接在資料庫建立的，`scaffold` 讀取時會把不認識的型別退化成字串並在日誌留下警告（`interval` 會明確以字串處理）。建議一律透過 Designer 管理 schema，讓驗證生效。
+</Note>
+
+## 特殊型別的設定 [#特殊型別的設定]
+
+### 列舉（ENUM） [#列舉enum]
+
+PostgreSQL 的 Designer **沒有獨立的列舉分頁**，ENUM 的可選值直接設定在欄位上：
+
+1. 欄位型別選 `ENUM`。
+2. 在欄位的詳細設定，於「值」輸入可選的值；可以用逗號一次輸入多個（例如 `pending,paid,shipped`）。
+
+儲存後，系統為這個欄位建立一個名為 `{資料表}_{欄位}_enum` 的列舉型別。API 會把可選的值當作限定字串。
+
+- 沒有任何值的 `ENUM` 欄位會被檢查擋下，無法儲存。
+- 設計建議會提醒「看起來是狀態或類型的文字欄位」改成 `ENUM`（例如 `status`、`type`），避免拼錯或出現未定義的狀態。
+
+### 向量（VECTOR） [#向量vector]
+
+向量欄位用於相似度搜尋（AI／RAG 應用）。設定項目：
+
+| 設定 | 選項 |
+| --- | --- |
+| 大小 | 向量維度，例如 `1536` |
+| 索引類型 | `ivfflat`、`hnsw` |
+| 距離度量 | `l2_distance`、`cosine_distance`、`inner_product` |
+
+<Note title="介面上還有其他距離度量">
+  設定視窗另外列出 `hamming_distance`、`jaccard_distance`，但平台目前只支援上表三種；選了其他值，儲存時會得到 `ANNOTATION_INVALID` 警告並被忽略。
+</Note>
+
+這些設定會寫成欄位的 `@vector_searchable` 註解，並自動生成 `/{table}/search/vector` 端點。若資料表有 `vector` 欄位但沒設定註解，系統會**預設啟用向量搜尋**，使用第一個 `vector` 欄位與 `cosine_distance`。見[進階 API 能力](/docs/advanced-api)。
+
+<Important>
+  `vector` 需要指定維度，例如 `VECTOR(1536)`。超過 2000 維（`halfvec` 超過 4000 維）又建立了 HNSW／IVFFlat 索引時，會被檢查擋下；請降低維度，或不建立索引。
+</Important>
+
+### 全文檢索（TSVECTOR） [#全文檢索tsvector]
+
+建立一個名為 `search_vector` 的 `TSVECTOR` 欄位並建索引，列表 API 的 `q` 參數就會自動啟用全文檢索。見[進階 API 能力](/docs/advanced-api)。
+
+### JSON 與陣列 [#json-與陣列]
+
+陣列在欄位詳細設定用「宣告陣列」開啟。結構彈性的資料優先使用 `JSONB`，API 會原樣傳回，不會解析或驗證其內容。
+
+## 選型別的速查 [#選型別的速查]
+
+| 想存什麼 | 用什麼 |
+| --- | --- |
+| 名稱、標題 | `VARCHAR`（記得設長度） |
+| 長文章 | `TEXT` |
+| 數量、庫存 | `INTEGER` / `BIGINT`（庫存加扣見[原子操作](/docs/atomic)） |
+| 金額 | `NUMERIC(12,2)` |
+| 開關 | `BOOLEAN` |
+| 建立／更新時間 | `TIMESTAMPTZ`（搭配 `auto_createdtime` 等註解） |
+| 彈性欄位 | `JSONB` |
+| 對外公開的識別碼 | `UUID` |
+| 嵌入向量 | `VECTOR` |
+
+## 相關資源 [#相關資源]
+
+- [設計資料表](/docs/schema-designer)
+- [註解系統](/docs/annotations)
+- [進階 API 能力](/docs/advanced-api)
+
+
+# 設計資料表
+
+- URL: https://revetw.github.io/cga-docs/docs/schema-designer
+- Summary: 用 Schema 設計器 在畫布上畫資料表與關聯，不寫 SQL。這張圖是之後所有 API 的唯一來源。
+- Product: CodeGenApps (CGA)
+
+## 功能 [#功能]
+
+Schema 設計器 是設計資料庫結構的視覺化畫布。你可以在畫布上新增資料表、設定欄位並拉出關聯線，不需要撰寫 SQL。本章說明畫布的操作方式、設計時必須遵守的規則，以及存檔前的檢查。
+
+畫布上的設計是後續所有 API 的依據：CGA 會讀取其中的欄位、型別、主鍵、外鍵與 `COMMENT` 註解，產生 REST、GraphQL、WebSocket 與 Swagger 文件。因此資料表一旦調整，重新部署後 API 也會隨之改變。
+
+<Note title="與註解系統的分工">
+  本章專注在資料表本身的設計。欄位的行為、驗證與權限規則，則在下一章的[註解系統](/docs/annotations)中說明。
+</Note>
+
+## 畫布介面一覽 [#畫布介面一覽]
+
+在側邊欄選「Schema 設計器」（路徑 `/designer`）進入。畫布右側的面板（PostgreSQL）有五個分頁：
+
+| 分頁 | 用途 |
+| --- | --- |
+| 資料表（Tables） | 新增資料表、編輯欄位、索引、聯合唯一約束、欄位註解與權限 |
+| 關聯（Relationships） | 檢視與編輯關聯：基數、更新時／刪除時的行為 |
+| 區域（Areas） | 畫一塊色塊把相關的資料表圈起來，只影響版面 |
+| 註解（Notes） | 在畫布上貼便條，只影響版面；畫面上也叫「註解」，但和資料表的 `COMMENT` 註解（`@type` 等）不同 |
+| 型別（Types） | 自訂複合型別（見下方說明） |
+
+<Note title="Areas 與 Notes 只影響版面">
+  區域與畫布上的註解便條只是整理工具，不會產生任何資料庫結構。
+</Note>
+
+<Important title="PostgreSQL 沒有「列舉」分頁，也請勿使用「型別」分頁">
+  - 列舉（ENUM）：直接在欄位上設定，沒有獨立的列舉分頁。見[欄位型別](/docs/schema-designer/field-types)。
+  - 自訂型別：「型別」分頁雖然存在，但 CGA 的型別清單與儲存驗證**不包含自訂型別**，欄位使用它會得到 `TYPE_UNSUPPORTED` 而無法儲存。
+</Important>
+
+<Mermaid
+  chart={`flowchart LR
+  subgraph C[畫布：拖拉資料表與關聯線]
+    T1[資料表 users]
+    T2[資料表 posts]
+    T2 -.外鍵.-> T1
+  end
+  subgraph P[右側面板分頁]
+    direction TB
+    A1[資料表] --- A2[關聯] --- A3[區域] --- A4[註解便條] --- A5[型別]
+  end
+  C --- P`}
+/>
+
+### 工具列 [#工具列]
+
+畫布上方的工具列：
+
+| 功能 | 說明 |
+| --- | --- |
+| 縮放、符合視窗 | 放大、縮小，或讓整張圖符合視窗 |
+| 搜尋並定位資料表 | 輸入名稱，自動捲動並放大到該資料表 |
+| 復原、重做 | 還原或重做編輯 |
+| 新增資料表、區域、註解便條 | 在畫布上新增 |
+| 儲存 | 儲存目前的圖，旁邊顯示最後儲存時間 |
+| 從來源匯入 | 見[其他建立方式](#其他建立方式) |
+| 版本 | 「記錄版本」把目前的圖存成一個版本，之後可以查看與還原 |
+| 活動記錄 | 查看這張圖的編輯活動 |
+
+右側面板上方可以切換三種檢視：資料表分頁、SQL 檢視與 DBML 檢視。SQL 與 DBML 檢視是**唯讀**的，顯示目前這張圖對應的內容並提供複製按鈕，**不能在這裡編輯**；要修改請回到分頁介面。畫面也可以顯示「問題」面板，列出目前偵測到的問題。
+
+### 資料表層級的設定 [#資料表層級的設定]
+
+雙擊資料表，或在資料表上按右鍵：
+
+| 項目 | 說明 |
+| --- | --- |
+| 編輯 | 名稱、顏色、描述、欄位、索引與聯合唯一約束 |
+| 權限設定 | 以介面設定 [`@oso`](/docs/annotations/permissions)：選角色、操作（新增、讀取、更新、刪除），並可加上「當前使用者 ID」的條件。系統核心資料表（`users`、`roles`、`user_roles`）的權限已鎖定 |
+| 設定 Webhooks | 設定資料表建立（C）、更新（U）、刪除（D）的**前置**與**後置** Webhook 網址，見[進階 API 能力](/docs/advanced-api) |
+| 設定預設過濾條件 | 為列表 API 強制加上不可覆蓋的條件，對應 [`@default_filter`](/docs/annotations/validation-and-output) |
+| 設定為 Public | 選擇要對未登入者開放的方法（`GET`、`POST`、`PUT`、`DELETE`），對應 [`@public_methods`](/docs/annotations/permissions) |
+
+<Important title="設定為 Public 的限制">
+  - **系統核心資料表不能設為 Public。**
+  - 資料表只要有欄位標了 `@type=auto_set_user_id`（需要登入者身分），就**不能設為 Public**，要先移除該欄位的設定。
+  - 設定公開的方法等於讓任何人免登入就能呼叫，介面也會提示這點。
+</Important>
+
+修改資料表名稱時，Designer 會提醒這會影響該表的 API 路徑，且對已有資料的表是**破壞性變更**。
+
+## 技術：畫布如何變成資料庫 [#技術畫布如何變成資料庫]
+
+- 每張資料表對應 PostgreSQL 的一張表。
+- 按儲存時，伺服器驗證你的圖、與上一版比對產生遷移 SQL；再按「部署」才會套用到資料庫並重新產生 API（見[儲存、檢查與部署](/docs/schema-designer/save-and-checks)）。
+- 部署後，產生器從資料庫反向讀取結構（欄位、型別、主鍵、外鍵、`COMMENT`），產生專案的 API（見[運作原理](/docs/architecture)）。
+- 資料表、欄位、關聯、註解全都以資料庫為準，所以資料庫即真實來源。
+
+### 設計規則 [#設計規則]
+
+儲存時，伺服器會依以下規則驗證（完整清單見[儲存、檢查與部署](/docs/schema-designer/save-and-checks)）：
+
+| 規則 | 說明 |
+| --- | --- |
+| 主鍵 | **每張表都必須有名為 `id`、型別 `INTEGER`、自增的單一主鍵**。`UUID` 與 `TEXT` 不可當主鍵（`UUID` 可當一般欄位） |
+| 命名 | 表名與欄位名只能用英文字母、數字、底線，不能以數字開頭，最長 63 字；建議一律小寫 snake_case |
+| 避免的名稱 | SQL 保留字與 Go 關鍵字（例如 `user`、`order`、`type`）可能造成產生或查詢失敗 |
+| 表名後綴 | 表名不可以 `_test` 結尾 |
+| 系統表 | `users`、`roles`、`user_roles` 不可修改、刪除或重建；要擴充使用者資料請新增表（例如 `user_profiles`），以 `user_id` 關聯 `users.id` |
+| 存取控制 | 沒有 `@oso` 的表，全部端點公開、不需登入 |
+
+<Important title="只支援單一 id 主鍵">
+  `scaffold` 的程式碼產生器本身能處理複合主鍵，但 Designer 儲存時的驗證要求每張表都是單一 `id INTEGER` 主鍵，使用複合主鍵會被擋下（`PK_INVALID`）。多對多關係請用有自己 `id` 的中介表，再用兩個外鍵欄位連到兩邊。
+</Important>
+
+### 欄位選項 [#欄位選項]
+
+欄位列上有名稱、型別、「可為空」與「主鍵」；展開該欄位的詳細設定還可以設定：
+
+| 選項 | 說明 |
+| --- | --- |
+| 主鍵 | 設為主鍵（必須是 `id`） |
+| 可為空 / 不允許空值 | 對應 `NOT NULL` |
+| 唯一值 | 對應 `UNIQUE`；多個欄位的組合唯一用「聯合唯一約束」 |
+| 自動遞增 | 序號欄位 |
+| 預設值 | 對應 `DEFAULT`，必須符合欄位型別 |
+| 檢查條件 | 對應 `CHECK` |
+| 宣告陣列 | 讓欄位成為該型別的陣列（PostgreSQL） |
+| 大小 | 例如 `VARCHAR` 長度、`VECTOR` 維度 |
+| 精確度 | `DECIMAL`／`NUMERIC` 以「大小, 位數」設定 |
+| 值 | `ENUM` 欄位的可選值，可用逗號批次輸入 |
+| 向量搜尋設定 | `VECTOR` 欄位的索引類型與距離度量 |
+| 註解 | 見下方 |
+
+資料表層級另外有索引與聯合唯一約束。
+
+### 欄位註解編輯器 [#欄位註解編輯器]
+
+欄位的註解不需要手寫：註解編輯器把 [`@` 標籤](/docs/annotations)包成選項：
+
+| 區塊 | 設定 |
+| --- | --- |
+| 欄位描述 | 一般說明文字 |
+| 別名（`@alias`） | API 的 JSON 欄位名稱 |
+| 規則（`@rule`） | 顯示或不顯示（`hide`） |
+| 特殊類型（`@type`） | `encode`、自動建立時間、自動更新時間、由 token 帶入使用者 id（`auto_set_user_id`）、僅管理員可寫入（`admin_only`，可搭配 `@owner_can_set`）、原子增減（`atomic`） |
+| 驗證規則（`@validate`） | 新增驗證規則並填入參數 |
+
+### 選填欄位：NULL 與 DEFAULT [#選填欄位null-與-default]
+
+API 的「建立」請求哪些欄位必填，是由資料表結構自動決定的：
+
+- 允許 `NULL` 的欄位 → 選填。
+- **非主鍵、且有 `DEFAULT` 的欄位 → 選填**（即使標了 `NOT NULL`）。
+- 其餘 → 必填。
+
+例如 `is_active BOOLEAN NOT NULL DEFAULT true`：建立使用者時不傳這個欄位也可以，資料庫會自動帶入 `true`。當你沒有傳值時，CGA 會把這個欄位從 `INSERT` 中完全省略，讓資料庫預設值生效，不會被零值（`false`、`0`、空字串）蓋掉；批次建立也一樣。
+
+<Important title="要把欄位設成「預設為 false／0」，請用 DEFAULT，不要靠前端補值">
+  只有「真的沒有傳」才會觸發預設值。如果前端自己送出 `false`，那就是寫入 `false`。
+</Important>
+
+## 先決條件 [#先決條件]
+
+- 已有 CGA 帳號，並建立或選擇一個專案。
+- 知道目前要編輯的是 `dev` 還是 `prod` 環境。
+
+## 程序 [#程序]
+
+<Steps>
+<Step>
+
+### 進入 Schema 設計器 [#進入-schema-設計器]
+
+在側邊欄選「Schema 設計器」，並確認右上角選對了專案（儲存時會寫入該專案）。
+
+</Step>
+<Step>
+
+### 新增資料表並命名 [#新增資料表並命名]
+
+按「新增資料表」，替它取名。表名不可重複，也不可空白。
+
+</Step>
+<Step>
+
+### 加欄位、選型別 [#加欄位選型別]
+
+按「新增欄位」，輸入欄位名稱，從下拉選單選型別。可用型別見[欄位型別](/docs/schema-designer/field-types)。
+
+</Step>
+<Step>
+
+### 設定主鍵 [#設定主鍵]
+
+勾選「主鍵」：`id`、`INTEGER`、自動遞增。
+
+</Step>
+<Step>
+
+### 拉外鍵關聯線 [#拉外鍵關聯線]
+
+把一個欄位左側的藍色小圓點，拖到另一張表的欄位上放開。細節見[關聯](/docs/schema-designer/relationships)。
+
+</Step>
+<Step>
+
+### 存檔 [#存檔]
+
+按儲存，伺服器驗證並保存；等約 20 秒差異計算完成後，按「部署」讓變更生效。見[儲存、檢查與部署](/docs/schema-designer/save-and-checks)。
+
+</Step>
+</Steps>
+
+完成後的圖大致是這樣（「拉關聯線」那一步產生 `posts.user_id → users.id`）：
+
+<Mermaid
+  chart={`erDiagram
+  users ||--o{ posts : "user_id"
+  users {
+    int id PK
+    string account
+  }
+  posts {
+    int id PK
+    string title
+    string content
+    int user_id FK
+    timestamptz created_at
+  }`}
+/>
+
+### 其他建立方式 [#其他建立方式]
+
+除了手動畫，Designer 還能從現有內容開始（工具列的「從來源匯入」）：
+
+| 方式 | 說明 |
+| --- | --- |
+| 貼上 SQL | 貼上建表的 DDL，解析成畫布 |
+| 上傳 `.sql` 檔 | 拖放或選擇 SQL 檔案 |
+| 從檔案匯入 | 匯入 CSV／Excel 並推導成資料表。預設啟用「AI 智慧翻譯與型別推斷」：把中文欄名自動翻成英文欄位，並保留中文當註解 |
+| AI 生成 Schema | 由 AI 助手產生 schema，再開啟 `/designer/:aiHistoryID` 加到目前畫布 |
+| 市集範本 | 到 [市集](/docs/marketplace) 選擇資料庫結構範本，加到目前的圖 |
+| AI／MCP 的設計器連結 | AI 工具（cga-mcp）會給你一條連結，打開後把設計的資料表加到目前的畫布；資料表名稱與現有的重複時會中止匯入 |
+
+<Note title="AI 的設計預覽">
+  AI 在儲存前可以給你一條預覽連結。打開後，整份草稿以**唯讀**方式顯示，不會存檔，也沒有部署按鈕，只用來讓你確認 AI 設計的內容。
+</Note>
+
+匯入的內容一律會再經過[儲存時的驗證](/docs/schema-designer/save-and-checks)，所以主鍵、型別與命名都要符合規則。
+
+<Note title="沒有「匯出」選單">
+  目前沒有下載 SQL 或 DBML 的匯出功能。需要時，從右側面板的「SQL 檢視」或「DBML 檢視」複製內容。
+</Note>
+
+### 版本與唯讀 [#版本與唯讀]
+
+- 版本：用「記錄版本」手動保存目前的圖，之後可查看與還原。
+- **線上環境是唯讀的**：切到線上環境（prod）時，畫布不能拖曳、編輯，也不能部署。請在開發環境修改，再用部署計畫上線。
+- **未儲存的變更**：ER 圖有未儲存的變更時，離開頁面會跳出提醒。部署到開發環境會被擋下（只會用最後儲存的版本）；部署到正式環境則會提示未儲存的變更不會包含在內。
+- **多人同時編輯**：如果你開啟圖之後，別人（其他分頁、其他成員，或 AI／MCP）已經儲存了新版本，你的儲存會被**擋下而不會覆蓋**，並提示「重新載入最新版本」。請重新載入後再套用你的修改。
+
+## 範例：users + posts [#範例users--posts]
+
+要做一個「文章帶作者」的部落格，作者就是預設的 `users` 系統表：
+
+1. 新增 `posts` 資料表。
+2. 加入欄位：`id`（`INTEGER`、主鍵、自動遞增）、`title`（`VARCHAR`、不允許空值）、`content`（`TEXT`）、`user_id`（`INTEGER`，型別要與 `users.id` 一致）、`created_at`（`TIMESTAMPTZ`、預設 `now()`）。
+3. 把 `posts.user_id` 的圓點拖到 `users.id`，確認關聯。
+4. 在資料表註解加上 [`@oso`](/docs/annotations/permissions)，否則 `posts` 的 API 會是公開的。
+5. 儲存，等差異計算完成後部署。
+
+之後打 `GET /api/posts?expand=users`，每篇文章就會帶出它的作者；反過來 `GET /api/users/1?expand=posts` 會列出該使用者的文章。詳見[自動生成的 API](/docs/generated-api)。
+
+<Note>
+  下一步：[欄位型別](/docs/schema-designer/field-types)，了解每種型別在 API 裡長什麼樣子。
+</Note>
+
+## 相關資源 [#相關資源]
+
+- [欄位型別](/docs/schema-designer/field-types)
+- [關聯](/docs/schema-designer/relationships)
+- [儲存、檢查與部署](/docs/schema-designer/save-and-checks)
+- [註解系統](/docs/annotations)
+- [運作原理](/docs/architecture)
+
+
+# 關聯
+
+- URL: https://revetw.github.io/cga-docs/docs/schema-designer/relationships
+- Summary: 拉關聯線建立外鍵，並了解它如何變成 API 的巢狀展開。
+- Product: CodeGenApps (CGA)
+
+## 建立關聯 [#建立關聯]
+
+關聯描述資料表之間的參照關係，會在資料庫中建立外鍵約束，並讓 API 支援關聯展開（`expand`）。本頁說明如何在畫布上建立一對一、一對多與多對多關聯，以及各項屬性的意義。
+
+每個欄位左側都有一顆藍色小圓點，用來拖曳建立關聯。
+
+<Steps>
+<Step>
+
+### 按住圓點 [#按住圓點]
+
+按住起點欄位左邊的藍色圓點，拖出一條線。
+
+</Step>
+<Step>
+
+### 放到目標欄位 [#放到目標欄位]
+
+在另一張表的欄位上放開。
+
+</Step>
+<Step>
+
+### 確認提案 [#確認提案]
+
+Designer 會跳出關聯提案視窗，確認後才真正建立。
+
+</Step>
+</Steps>
+
+拖拉的結果是一條從「外鍵欄位」指向「主鍵欄位」的關聯：
+
+<Mermaid
+  chart={`erDiagram
+  users ||--o{ posts : "posts.user_id → users.id"
+  users {
+    int id PK
+    string account
+  }
+  posts {
+    int id PK
+    string title
+    int user_id FK
+  }`}
+/>
+
+### Designer 會幫你判斷方向 [#designer-會幫你判斷方向]
+
+通常你會從「普通欄位」（例如 `posts.user_id`）拉到「主鍵／唯一欄位」（例如 `users.id`）。Designer 依兩端的性質自動處理：
+
+| 你拉的方向 | 結果 |
+| --- | --- |
+| 普通欄位 → 主鍵／唯一欄位 | 直接提案（最常見的正確操作） |
+| 主鍵／唯一欄位 → 普通欄位 | 方向反了，**自動修正**後再提案 |
+| 主鍵／唯一欄位 ↔ 主鍵／唯一欄位 | 請你選擇關係類型 |
+| 普通欄位 ↔ 普通欄位 | 無法自動建立，因為目標欄位不是唯一鍵 |
+
+<Important title="目標欄位必須是主鍵或唯一值">
+  外鍵必須指向主鍵或有唯一值約束的欄位。如果目標是一個普通欄位，請先把它設為「唯一值」，或改拉到主鍵。
+</Important>
+
+同樣的兩個欄位之間已存在關聯時，不會重複建立；也不能把欄位連回自己。
+
+### 多對多 [#多對多]
+
+多對多關係需要一張**中介表**。在提案視窗選擇「多對多」，Designer 會自動建立：
+
+| 項目 | 內容 |
+| --- | --- |
+| 資料表 | 名為 `{表A}_{表B}`，例如 `students` 與 `courses` 會得到 `students_courses` |
+| 主鍵 | 自己的 `id`（`INTEGER`、自動遞增），符合[設計規則](/docs/schema-designer) |
+| 外鍵欄位 | `{表A}_id`、`{表B}_id`，不允許空值，型別跟隨兩張表的主鍵 |
+| 時間欄位 | `created_at`、`updated_at` |
+| 聯合唯一約束 | `({表A}_id, {表B}_id)`，同一組關聯不會重複 |
+| 關聯 | 兩條多對一關聯，刪除時為 `Cascade`（任一邊刪除，中介表的紀錄一併移除） |
+| 權限 | 預設只有 `admin` 能存取（`@oso`）；要讓一般使用者使用，請自行修改權限 |
+
+## 關聯的屬性 [#關聯的屬性]
+
+在「關聯」分頁（或點畫布上的關聯線）可以編輯：
+
+| 屬性 | 說明 |
+| --- | --- |
+| 名稱 | 關聯（外鍵約束）名稱，不可重複 |
+| 起點／終點 | 哪個資料表的哪個欄位；可按「交換」對調 |
+| 基數 | 一對一、一對多、多對一 |
+| 多方標籤 | 純標示用 |
+| 更新時（ON UPDATE） | 被參照的值變動時的行為 |
+| 刪除時（ON DELETE） | 被參照的資料被刪除時的行為 |
+
+`ON UPDATE` / `ON DELETE` 可選：
+
+| 選項 | 行為 |
+| --- | --- |
+| 不採取動作（No action） | 預設；違反約束時拒絕 |
+| 限制（Restrict） | 有子資料就禁止 |
+| 連鎖（Cascade） | 子資料一起更新／刪除 |
+| 設為空值（Set null） | 子資料的外鍵設為 `NULL`（該欄位需允許空值） |
+| 設為預設值（Set default） | 子資料的外鍵設為預設值 |
+
+<Note title="怎麼選刪除行為">
+  文章屬於使用者、使用者刪除後文章也應消失 → `Cascade`。訂單參照商品、商品不該被隨意刪掉 → `Restrict`。
+</Note>
+
+## 關聯如何影響 API [#關聯如何影響-api]
+
+資料庫的外鍵會讓生成的 API 多出**巢狀展開**能力，用 `expand` 查詢參數一次取回關聯資料：
+
+| 寫法 | 效果 |
+| --- | --- |
+| `?expand=users` | 展開外鍵指向的物件（文章帶出作者） |
+| `?expand=posts` | **反向一對多**：使用者帶出名下所有文章（即使資料庫沒有對應的物理外鍵也能偵測） |
+| `?expand=posts.users.profiles` | 多層展開，無層數限制 |
+| `?expand=users(id,account)` | 限定回傳欄位，其餘欄位完全不出現在 JSON 中 |
+
+批次載入（Dataloader）讓這些展開以固定次數的查詢完成，不會有 N+1 問題。單一主鍵與複合主鍵都支援。
+
+<Note title="展開不會越權">
+  展開的每一個子物件都會再經過[權限（`@oso`）](/docs/annotations/permissions)檢查。呼叫者無權讀取的子物件，會被安全地過濾為 `null`；GraphQL 的巢狀查詢也一樣。
+</Note>
+
+REST 與 GraphQL 共用同一套關聯與權限，所以在 Designer 畫一條線，兩種協定都會得到對應的巢狀查詢。
+
+## 相關資源 [#相關資源]
+
+- [設計資料表](/docs/schema-designer)
+- [自動生成的 API](/docs/generated-api)
+- [認證、角色與 2FA](/docs/auth)
+
+
+# 儲存、檢查與部署
+
+- URL: https://revetw.github.io/cga-docs/docs/schema-designer/save-and-checks
+- Summary: 儲存時伺服器會驗證哪些規則（錯誤與警告）、儲存與部署的差別、開發與正式環境的部署計畫，以及方案限制。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本頁說明資料表設計完成之後，如何儲存、通過平台的檢查，並部署到開發與正式環境。內容涵蓋儲存時的錯誤與警告代碼、部署流程、正式環境的部署計畫，以及修改既有資料表時的注意事項。
+
+在 Schema 設計器 修改資料表後，要經過兩個動作才會生效：
+
+| 動作 | 做什麼 | 資料庫有變嗎 |
+| --- | --- | --- |
+| **儲存** | 伺服器驗證你的 ER 圖，通過後保存，並計算與上一版的 schema 差異 | 否 |
+| **部署** | 把差異套用到資料庫，並重新產生、建置專案 API | 是 |
+
+<Important title="儲存之後還要部署">
+  儲存只是保存設計。要讓資料庫與 API 真正變更，必須再按「部署」。部署只會使用**最後一次儲存**的版本，畫面上尚未儲存的變更不會被部署。
+</Important>
+
+## 儲存時的驗證 [#儲存時的驗證]
+
+按下儲存，伺服器會依一份共用的規則集驗證整張圖（`POST /api/projects/{id}/diagram/save`）。同一份規則也提供給 MCP 工具與 AI 使用。
+
+- **錯誤（error）**：不會儲存，Designer 會顯示錯誤數量與前三項。
+- **警告（warning）**：仍會儲存，但提示你注意。
+
+### 錯誤 [#錯誤]
+
+| 代碼 | 說明 |
+| --- | --- |
+| `TABLE_DUPLICATE` | 表名重複（不分大小寫） |
+| `TABLE_FORBIDDEN_SUFFIX` | 表名不可以 `_test` 結尾 |
+| `FIELD_DUPLICATE` | 同一張表的欄位名稱重複 |
+| `TYPE_UNSUPPORTED` | 使用了不支援的型別（例如 `TIME`），見[欄位型別](/docs/schema-designer/field-types) |
+| `PK_MISSING` | 缺少主鍵：每張表都必須有 `id`、`INTEGER`、自增的主鍵 |
+| `OSO_CONDITION_UNSUPPORTED` | `@oso` 的條件不支援：目前只支援「本表的欄位 `eq` `actor.id`」（只能存取自己的資料）。條件欄位必須是本表的欄位，運算子必須是 `eq`，目標必須是 `actor.id` |
+| `OWNER_CAN_SET_INVALID` | `@owner_can_set` 用法不對：必須和 `@type=admin_only` 一起使用、資料表要有 `@type=auto_set_user_id` 欄位、至少有一個值，且值只能用英數與 `_ . : -`，見[特殊欄位](/docs/annotations/column-types#owner_can_set擁有者可改成特定值) |
+| `PK_INVALID` | 主鍵必須是單一欄位 `id`，型別 `INTEGER`（`UUID` 可當一般欄位，不可當主鍵） |
+| `*_NAME_EMPTY` | 表名或欄位名為空 |
+| `*_NAME_INVALID` | 名稱只能用英文字母、數字、底線，且不能以數字開頭 |
+| `*_NAME_TOO_LONG` | 名稱超過 63 字 |
+| `SYSTEM_TABLE_REMOVED` / `SYSTEM_TABLE_RENAMED` | 系統表（`users`、`roles`、`user_roles`）不可刪除或改名 |
+| `SYSTEM_FIELD_REMOVED` / `SYSTEM_FIELD_CHANGED` | 系統表的欄位不可刪除、改名或改型別 |
+
+### 警告 [#警告]
+
+| 代碼 | 說明 |
+| --- | --- |
+| `TABLE_PUBLIC` | 沒有 `@oso`，這張表的 API 全部公開、不需登入。需要保護請加上 [`@oso`](/docs/annotations/permissions) |
+| `PK_NOT_INCREMENT` | 主鍵建議設為自增 |
+| `AUTO_CREATED_NO_DEFAULT` | 標了 `@type=auto_createdtime` 但欄位沒有預設值：建立時間是靠資料庫預設值填入，沒有預設值時新增的資料會是空的。請把預設值設成 `CURRENT_TIMESTAMP` |
+| `*_NAME_STYLE` | 名稱建議用小寫 snake_case |
+| `*_NAME_RESERVED` | 名稱是 SQL 保留字或 Go 關鍵字，可能造成產生或查詢失敗 |
+| `ANNOTATION_INVALID` | 註解的值不合法。例如 `@type` 不在清單內會被忽略；`@oso` 的大括號成對、但內容不是合法 JSON 時，儲存會出現這個警告。`@oso` 格式更嚴重錯誤（缺少 `=` 或 `{`、大括號沒閉合）時，儲存時**不會**有警告；不論哪種情況，執行時**該資料表只剩 `admin` 能存取**，而不是被忽略 |
+| `OSO_CONDITIONAL_CREATE` | 帶條件的 `create` 規則不會生效，見[權限](/docs/annotations/permissions) |
+| `SYSTEM_FIELD_ADDED` | 不建議在系統表新增欄位，請改用新表並以 `user_id` 關聯 |
+
+<Note title="公開表的提醒只會出現一次">
+  你上次儲存時就已經公開的表，之後儲存不會重複提醒 `TABLE_PUBLIC`，避免刻意公開的表每次都跳出警告。
+</Note>
+
+### 設計建議 [#設計建議]
+
+儲存後，Designer 可能顯示「設計建議（N 項，不影響存檔）」（最多列出 5 項）。這些是**不阻擋儲存**的優化提醒，每一條都附原因與建議的改法，而且**同一條建議只在第一次出現時提醒**，之後不會重複。
+
+| 代碼 | 提醒什麼 |
+| --- | --- |
+| `OWNER_FIELD_NOT_AUTO` | 權限以某欄位判斷「本人」，但該欄位前端可以自己填；建議標 `@type=auto_set_user_id` |
+| `PERSONAL_DATA_READABLE` | 某角色可以讀取所有資料（沒有條件），卻包含個資欄位；若只該看自己的，請加條件 |
+| `PUBLIC_WRITE` | `@public_methods` 讓未登入的人也能寫入；報名表、留言才需要 |
+| `MISSING_TIMESTAMPS` | 建議加 `created_at`（`auto_createdtime`）與 `updated_at`（`auto_updatedtime`） |
+| `SENSITIVE_FIELD_EXPOSED` | 看起來是敏感欄位（密碼、token、金鑰、身分證、卡號等）會原樣回傳；建議 `@rule=hide`、限制讀取權限，密碼用 `@type=encode` |
+| `MONEY_FLOAT` | 金額欄位用了浮點型別；建議改成 `NUMERIC(12,2)` |
+| `STATUS_AS_TEXT` | 狀態或類型欄位建議改成 `ENUM` |
+| `FK_NO_INDEX` | 外鍵欄位建議加索引 |
+| `FK_NAME` | 外鍵欄位建議命名為 `{參照表單數}_id` |
+| `MISSING_VALIDATE` | 例如 Email、網址欄位建議加格式驗證 |
+| `JOIN_NO_UNIQUE` | 多對多的中介表建議在兩個外鍵上加唯一索引 |
+| `REDUNDANT_INDEX` | 索引與主鍵或另一個索引重複，可以移除 |
+| `TABLE_NAME_PLURALITY` | 表名單複數不一致，API 路徑會不統一 |
+
+### Designer 本機的檢查 [#designer-本機的檢查]
+
+編輯過程中，「問題」面板也會即時檢查一些基本問題，例如表或欄位未命名、未指定型別、列舉沒有值、預設值與型別不符、索引為空、關聯名稱重複，以及向量索引維度超出上限（`vector` 超過 2000 維、`halfvec` 超過 4000 維且建了索引）。
+
+### 多人同時編輯 [#多人同時編輯]
+
+儲存時會檢查你開啟這張圖之後，是否已有別人（其他分頁、其他成員，或 AI／MCP）存了新版本。有的話，你的儲存會被**擋下（`409`）而不會覆蓋**，畫面提示「重新載入最新版本」，請重新載入後再套用修改。
+
+## 儲存時發生什麼事 [#儲存時發生什麼事]
+
+<Steps>
+<Step>
+
+### 驗證 [#驗證]
+
+檢查你是否為專案成員，並依上面的規則驗證。有錯誤就停止，不儲存。
+
+</Step>
+<Step>
+
+### 產生 SQL [#產生-sql]
+
+伺服器比對「上一次儲存的版本」與目前版本，產生**遷移 SQL**與完整 DDL。
+
+</Step>
+<Step>
+
+### 保存 [#保存]
+
+保存 ER 圖（同時檢查你的角色與方案的資料表數量上限）、建立快照，並上傳 SQL。
+
+</Step>
+<Step>
+
+### 計算差異 [#計算差異]
+
+伺服器非同步計算 schema 差異，約 20 秒。這段時間內「部署」按鈕會被鎖住；差異算完才能部署（太早部署會被拒絕，回 `409`）。
+
+</Step>
+</Steps>
+
+## 部署 [#部署]
+
+### 開發環境（dev） [#開發環境dev]
+
+1. 儲存，並等待差異計算完成。
+2. 按「部署」，確認。
+3. 伺服器把 schema 差異套用到資料庫，再觸發 `scaffold` 重新產生並建置專案 API。
+
+部署進行中會顯示狀態；Schema 差異計算、建置或部署尚未完成時，不能再次部署。
+
+### 正式環境（prod） [#正式環境prod]
+
+<Important title="Free 方案不能部署正式環境">
+  Free 方案不含線上環境，部署到正式環境會回 `403`。成員部署時，看的是**專案擁有者**的方案。要上線請先升級方案，見[方案與帳單](/docs/project-management/plans-and-billing)。
+</Important>
+
+把 dev 設計部署到正式環境時，會先產生**部署計畫**：比對正式環境與 dev 已套用的 schema，並用正式環境的實際資料檢查每一項變更。計畫把變更分成三類：
+
+| 類別 | 說明 |
+| --- | --- |
+| 自動 | 可直接套用的變更 |
+| 需確認 | 會刪除資料的變更，**只有專案擁有者**能確認 |
+| 無法執行 | 在正式環境一定會失敗或會改變既有資料；請回 dev 修正 ER 圖後重新部署 |
+
+- 計畫會偵測「可能是改名的欄位」：若欄位其實是改名，選擇新的欄位名稱即可保留資料，否則維持刪除。
+- 套用前，會自動備份受影響的資料表，**保留 90 天**。
+- 計畫過期時會自動重新產生。
+- 正式環境只會部署 dev **已套用**的版本。
+
+<Important title="先在 dev 驗證">
+  開發與正式環境是分開的。先在 dev 部署並驗證，再部署到 prod。
+</Important>
+
+## 修改既有資料表的注意事項 [#修改既有資料表的注意事項]
+
+遷移 SQL 由伺服器依差異產生：
+
+| 修改 | 遷移 SQL |
+| --- | --- |
+| 資料表改名 | `ALTER TABLE … RENAME TO …` |
+| 欄位改名 | `ALTER TABLE … RENAME COLUMN … TO …` |
+| 新增欄位 | 加入該欄位 |
+| 改型別 | `ALTER COLUMN … TYPE …`，部分型別轉換可能需要手動 `USING` |
+| 改預設值 | `SET DEFAULT` / `DROP DEFAULT` |
+| 改成「不允許空值」 | 先把既有 `NULL` 補成預設值，再 `SET NOT NULL` |
+| 改回「可為空」 | `DROP NOT NULL` |
+| 新增／刪除／修改關聯 | 對應的外鍵約束指令 |
+
+<Important title="刪除資料表或欄位要特別小心">
+  刪除會造成資料遺失。正式環境的部署計畫會把刪除資料的變更列為「需確認」，並先備份。
+</Important>
+
+## 方案限制 [#方案限制]
+
+每個專案可建立的資料表數量依方案而定（以產品「方案」頁為準）。**系統表**（`users`、`roles`、`user_roles`）不計入；超過上限回 `403`：
+
+| 方案 | 資料表上限 |
+| --- | --- |
+| Free | 10 |
+| Hobby | 10 |
+| Pro | 20 |
+| Business | 不限 |
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="按儲存卻沒有成功？">
+
+看提示的錯誤訊息：多半是缺少 `id` 主鍵、用了不支援的型別、名稱不合法，或表名以 `_test` 結尾。錯誤清單見上方表格。
+
+</Accordion>
+<Accordion title="部署按鈕按不下去？">
+
+儲存後伺服器約需 20 秒計算 schema 差異，期間按鈕會鎖住。若有建置或部署正在進行，也要等它完成。
+
+</Accordion>
+<Accordion title="我可以直接用 SQL 建表嗎？">
+
+可以匯入 DDL，但儲存時一樣會經過上面的驗證，所以主鍵、型別與命名都要符合規則。
+
+</Accordion>
+<Accordion title="為什麼某個欄位在 API 裡是字串？">
+
+`inet`、`cidr`、`macaddr`、`tsvector` 等型別在 API 中以字串表示，見[欄位型別](/docs/schema-designer/field-types)。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [設計資料表](/docs/schema-designer)
+- [欄位型別](/docs/schema-designer/field-types)
+- [權限](/docs/annotations/permissions)
+- [運作原理](/docs/architecture)
+
+
+# 安全最佳實務
+
+- URL: https://revetw.github.io/cga-docs/docs/security
+- Summary: 上線前的安全檢查清單：公開表、權限規則、工作流特權、金鑰、CORS、JWT 與網站公開檔案。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+CGA 的安全相關規則分散在各個章節。本頁把最容易出問題的項目整理成一份檢查清單，建議在專案上線之前逐項確認；每一項都附有對應章節的連結，方便回頭查閱細節。
+
+## 資料表與權限 [#資料表與權限]
+
+<Important title="需要保護的資料表一定要加上 @oso">
+  沒有 `@oso` 的資料表，其所有端點都會公開在 `/api/public/` 之下，不需要登入，任何人都可以讀寫。儲存時雖然會出現 `TABLE_PUBLIC` 警告，但不會阻止你儲存，所以請自行確認每一張需要保護的資料表都已設定。
+</Important>
+
+| 檢查 | 做法 |
+| --- | --- |
+| 每張表都有 `@oso` | 除非是刻意公開的資料 |
+| 使用者只能存取自己的資料 | `user` 的讀、改、刪帶 `user_id eq actor.id` 條件，並用 `@type=auto_set_user_id` 自動填入擁有者，見[權限](/docs/annotations/permissions) |
+| 只有部分動作公開 | 用 `@public_methods=["GET"]`，不要整表公開 |
+| 敏感欄位不外洩 | 密碼、TOTP 金鑰等用 `@rule=hide`；密碼加 `@type=encode` |
+| 使用者不能自己改的欄位 | `@type=admin_only`（例如 `is_active`、`role`），防止 mass assignment；需要讓擁有者做特定改變（如取消預約）時加 `@owner_can_set` |
+| 庫存、點數 | `@type=atomic` 加 `admin_only`，只用 `adjust` 增減 |
+| `@oso` JSON 寫對 | 格式錯誤會退回「只有 admin」，條件只支援「本表欄位 `eq` `actor.id`」 |
+
+## 工作流是有特權的程序 [#工作流是有特權的程序]
+
+<Important title="系統權限的工作流不檢查 @oso">
+  工作流有兩種權限模式：**呼叫者權限**（新工作流預設）會套用 `@oso` 與 `admin_only`；**系統權限**的 `apiNode` 直接呼叫服務層，**不會套用 `@oso`**，也不會自動加上 owner-scoped 的條件與 `admin_only` 剝除。系統權限的工作流，誰能呼叫它，就能做它裡面的所有事。
+</Important>
+
+- 工作流端點預設**需要 token**；只有金流回呼這類必須公開的才關閉。
+- 公開的工作流只做**必要**的寫入，並在最前面驗證來源（例如綠界的 `/ecpay/callback` 驗章）。
+- 需要「只有某角色」或「只能動自己的資料」時，在流程內用 `conditionNode` 自己檢查；也可以用「限定可以呼叫的角色」直接擋掉不該呼叫的人，並用 `triggerNode.user` 取得可信的呼叫者身分。
+- `transactionNode` 保證資料一致，不是權限機制。
+
+## 金鑰與機密 [#金鑰與機密]
+
+| 項目 | 說明 |
+| --- | --- |
+| Public API Key | 公開金鑰，可放前端；只擋掉「完全沒有身分」的請求 |
+| 使用者 token | access／refresh token 不要寫進程式碼或公開的網站 |
+| 第三方服務金鑰 | 由伺服器持有（市集 設定），**不要**放前端 |
+| 網站檔案 | 部署的網站檔案**全部公開**，不要放任何密鑰 |
+| JWT 密鑰 | 重新產生會讓所有使用者登出，只在外洩時做 |
+| Public API Key 重新產生 | 舊金鑰立即失效，先更新所有用到它的應用程式 |
+| 連接器的呼叫權限 | 連接器端點用的是你專案的金鑰，**預設只有 `admin` 能直接呼叫**；要開放給其他角色先想清楚（刷退、群發、寄信都會動到你的第三方帳號），會員要用的功能請經過工作流 |
+| Webhook 簽章密鑰 | 用來驗證 `@webhooks` 與平台送出的請求來源；接收端要驗簽 |
+| 後台登入 cookie | 只會送回平台自己的 API，不會送到你的專案 API（`*.cgapps.dev`），也不會帶進工作流 |
+
+## 網路與前端 [#網路與前端]
+
+- **CORS**：只允許你的前端網域（完整網址）；萬用字元 `*` 與空值會被儲存檢查擋下（`400`）。`*.pages.dev` 的網站已預設允許；自訂網域綁定後會自動加入。
+- **SSRF**：`httpRequestNode` 與 Webhooks 會阻擋連到內網、私有網段與雲端 metadata，不要試圖繞過。
+- **公開回呼端點**：金流等外部回呼無法帶 token，必須自己驗章。
+
+## 帳號 [#帳號]
+
+- 對高權限帳號（admin）啟用 [2FA](/docs/auth/two-factor)。
+- 註冊密碼至少 8 個字元；OAuth 登入設定限 owner／admin 修改，密鑰會被遮罩。
+- 定期檢視[專案成員](/docs/project-management/members)，移除不再需要的人；檢視者不能修改 schema 與部署。
+
+## SQL 與管理工具 [#sql-與管理工具]
+
+- **SQL Console** 專案角色 owner、admin、editor 都能寫入（只有檢視者 viewer 唯讀），**不經過** `@oso`、`admin_only` 與快取失效；只在必要時使用，`UPDATE`／`DELETE` 一定加 `WHERE`。
+- **SQL 轉 API** 預設需要登入，改成公開時要確認風險；`@rule=hide` 欄位只能寫入、不能讀取。
+- 資料維護以你的專案角色呼叫 API：owner、admin、editor 以 `admin` 身分，檢視者使用唯讀角色，只能讀取。
+
+## 正式環境 [#正式環境]
+
+- 正式環境在後台是**唯讀**的，變更用部署計畫。
+- 會刪除資料的變更只有專案擁有者能核准，套用前自動備份（保留 90 天）。
+- AI 工具（cga-mcp）部署或修改正式環境前一定會先問你；核准連結請確認內容再同意。
+
+## 上線前檢查清單 [#上線前檢查清單]
+
+- [ ] 每張表都有 `@oso`，或刻意公開並確認。
+- [ ] 沒有 `TABLE_PUBLIC` 以外未處理的警告。
+- [ ] 敏感欄位有 `@rule=hide`；密碼有 `@type=encode`。
+- [ ] 使用者不能改的欄位有 `@type=admin_only`。
+- [ ] 工作流端點需要 token；公開的工作流已驗證來源。
+- [ ] CORS 只列你的網域。
+- [ ] 網站與前端程式碼中沒有任何私密金鑰。
+- [ ] admin 帳號啟用 2FA。
+- [ ] 已在 dev 完整測過，再依部署計畫上正式環境。
+
+## 相關資源 [#相關資源]
+
+- [權限](/docs/annotations/permissions)
+- [工作流引擎](/docs/workflow)
+- [專案設定](/docs/project-management/settings)
+- [錯誤與狀態碼速查](/docs/errors)
+
+
+# Showcase A — 小型電商
+
+- URL: https://revetw.github.io/cga-docs/docs/showcase/ecommerce
+- Summary: 旗艦範例：原子扣庫存、結帳交易、綠界金流、商品圖與前端，把「原子 + 工作流 + 金流」串成完整的買賣流程。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本範例實作一間單品結帳的小店，是最完整的綜合練習。流程為：買家選擇商品與數量，系統扣庫存並建立訂單（兩個動作必須同時成功，否則都不發生），接著導向綠界付款，付款成功後訂單自動更新為「已付款」。範例會串接原子操作、工作流交易、第三方金流、檔案儲存與前端部署。
+
+**用到的章節：** [設計資料表](/docs/schema-designer) · [註解](/docs/annotations) · [認證](/docs/auth) · [原子操作](/docs/atomic) · [工作流與交易](/docs/workflow) · [第三方整合（綠界）](/docs/integrations) · [檔案儲存](/docs/file-storage) · [前端與網域](/docs/deploy-frontend)
+
+<Mermaid
+  chart={`sequenceDiagram
+  participant B as 買家（前端）
+  participant A as 專案 API
+  participant E as 綠界
+  B->>A: POST /api/workflow/{checkout}/execute
+  Note over A: transactionNode：扣庫存 → 建立訂單
+  A->>E: /ecpay/checkout
+  A-->>B: payment_url
+  B->>A: 導向 payment_url（/api/ecpay/pay）
+  A->>E: 付款表單
+  E-->>A: 背景通知（callback 工作流）
+  Note over A: 驗章 → 訂單改為 paid
+  A-->>E: 1|OK`}
+/>
+
+## 先決條件 [#先決條件]
+
+- 一個專案（開發環境），已有預設的認證資料表。
+- 綠界的測試特店（測試環境可用 `2000132`）。
+- 已在市集設定好 ECPay，環境選 `stage`，並開啟「接收 webhook 事件」（見[第三方整合](/docs/integrations)）。
+
+## 步驟 1：設計資料表 [#步驟-1設計資料表]
+
+### `products` [#products]
+
+| 欄位 | 型別 | 設定 |
+| --- | --- | --- |
+| `id` | `INTEGER` | 主鍵、自動遞增 |
+| `name` | `VARCHAR(255)` | 不允許空值 |
+| `description` | `TEXT` | |
+| `price` | `NUMERIC(12,2)` | 不允許空值（金額用 `NUMERIC`） |
+| `stock` | `INTEGER` | 不允許空值，預設 `0` |
+| `image_url` | `TEXT` | 商品圖網址 |
+| `is_active` | `BOOLEAN` | 不允許空值，預設 `true` |
+| `created_at` | `TIMESTAMPTZ` | 不允許空值，預設 `now()` |
+
+### `orders` [#orders]
+
+| 欄位 | 型別 | 設定 |
+| --- | --- | --- |
+| `id` | `INTEGER` | 主鍵、自動遞增 |
+| `user_id` | `INTEGER` | 不允許空值；連到 `users.id` |
+| `product_id` | `INTEGER` | 不允許空值；連到 `products.id`，刪除時選 `Restrict` |
+| `quantity` | `INTEGER` | 不允許空值 |
+| `total_amount` | `NUMERIC(12,2)` | 不允許空值 |
+| `merchant_trade_no` | `VARCHAR(20)` | 不允許空值、**唯一值**（綠界訂單編號） |
+| `status` | `VARCHAR(20)` | 不允許空值，預設 `pending` |
+| `created_at` | `TIMESTAMPTZ` | 不允許空值，預設 `now()` |
+
+把 `orders.user_id` 拖到 `users.id`、`orders.product_id` 拖到 `products.id` 建立關聯。`merchant_trade_no` 設為唯一值後，會自動多出 `GET /api/orders/by_merchant_trade_no/{merchant_trade_no}` 端點，下面付款回呼會用到。
+
+## 步驟 2：註解與權限 [#步驟-2註解與權限]
+
+```sql
+-- 商品
+COMMENT ON COLUMN products.stock IS '庫存 @type=atomic @type=admin_only';
+COMMENT ON COLUMN products.price IS '價格 @validate="gte=0"';
+COMMENT ON TABLE products IS '商品 @oso={"rules":[
+  {"actor":"admin","actions":["*"],"condition":null},
+  {"actor":"user","actions":["read"],"condition":null}
+]} @public_methods=["GET"]';
+
+-- 訂單
+COMMENT ON COLUMN orders.user_id IS '買家 @type=auto_set_user_id';
+COMMENT ON COLUMN orders.quantity IS '數量 @validate="required,gte=1"';
+COMMENT ON COLUMN orders.status IS '狀態 @validate="oneof=pending paid cancelled"';
+COMMENT ON COLUMN orders.created_at IS '建立時間 @type=auto_createdtime';
+COMMENT ON TABLE orders IS '訂單 @oso={"rules":[
+  {"actor":"admin","actions":["*"],"condition":null},
+  {"actor":"user","actions":["read"],
+    "condition":{"field":"user_id","operator":"eq","target":"actor.id"}}
+]}';
+```
+
+| 設計 | 原因 |
+| --- | --- |
+| `stock` 同時標 `atomic` 與 `admin_only` | 庫存只能用 `adjust` 原子增減；一般 CRUD 只有 admin 能直接設定 |
+| `products` 加 `@public_methods=["GET"]` | 未登入的訪客也能瀏覽商品（走 `/api/public/products`） |
+| `user` 對 `orders` 只有 `read`（限自己的） | 訂單**只由結帳工作流建立**，買家無法自己偽造訂單 |
+
+<Note title="為什麼買家不需要 update 權限就能扣庫存">
+  結帳工作流使用系統權限，在伺服器內直接呼叫服務層，不經過 `@oso` 檢查（見[工作流的權限模型](/docs/workflow#工作流的權限模型)）。所以買家不需要、也不應該有 `products` 的 `update` 權限，庫存只能透過你設計好的結帳流程被扣。
+</Note>
+
+儲存、等差異計算完成後部署。
+
+## 步驟 3：上架商品 [#步驟-3上架商品]
+
+1. 在 File Storage 上傳商品圖，在檔案選單選「複製連結」。
+2. 在 Data Manage → 資料維護 選 `products`，按「新增項目」，填入名稱、價格、庫存（用 admin 身分）與圖片網址。
+
+列表頁需要縮圖時，在圖片網址的網域後加上處理參數，例如 `fit-in/300x300/`（見[檔案儲存](/docs/file-storage)）。
+
+## 步驟 4：結帳工作流 [#步驟-4結帳工作流]
+
+在 Workflow 新增工作流，描述填「結帳」，需要 token 保持勾選，使用預設端點 `POST /api/workflow/{workflow_id}/execute`（不需要重新建置）。**權限模式選「系統權限」**（新工作流預設是呼叫者權限，會套用買家的 `@oso`，買家沒有 `products` 的 `update` 權限，扣庫存會被拒絕）。
+
+<Mermaid
+  chart={`flowchart LR
+  T([triggerNode<br/>product_id, quantity]) --> TX[[transactionNode]]
+  TX -->|txBody| G[apiNode<br/>取商品] --> C[codeNode<br/>算總額·訂單編號] --> K{conditionNode<br/>可購買?}
+  K -->|if| D[apiNode<br/>adjust 扣庫存] --> O[apiNode<br/>建立訂單]
+  TX -->|afterTx| Q{conditionNode<br/>可購買?}
+  Q -->|if| P[apiNode<br/>/ecpay/checkout] --> R([responseNode<br/>回 payment_url])
+  Q -->|else| E([responseNode<br/>400 無法購買])`}
+/>
+
+| 節點 | 設定 |
+| --- | --- |
+| `triggerNode` | 請求主體：`product_id`（整數）、`quantity`（整數） |
+| `transactionNode` | `txBody` 連到「取商品」，`afterTx` 連到「綠界結帳」 |
+| `apiNode` 取商品 | `GET /products/{id}`，`id` 填 `{{triggerNode.body.product_id}}` |
+| `codeNode` 計算 | 見下方程式碼 |
+| `conditionNode`（`txBody` 內） | `{{calc.result.ok}}` `is_true`；`else` 不接後續（交易內沒有寫入就直接提交，但之後**仍會執行 `afterTx`**，所以下面還要再檢查一次） |
+| `apiNode` 扣庫存 | `POST /products/{id}/stock/adjust`，`id` 填 `{{triggerNode.body.product_id}}`，`delta` 填 `{{calc.result.negQty}}` |
+| `apiNode` 建立訂單 | `POST /orders`：`product_id`、`quantity`、`total_amount`（`{{calc.result.total}}`）、`merchant_trade_no`（`{{calc.result.tradeNo}}`）、`status`（`pending`）；`user_id` 由 JWT 自動帶入 |
+| `conditionNode`（`afterTx` 開頭） | `{{calc.result.ok}}` `is_true`；`if` 接「綠界結帳」，`else` 接 `responseNode`（狀態碼 `400`，訊息「無法購買」） |
+| `apiNode` 綠界結帳 | `POST /ecpay/checkout`，見下方 |
+| `responseNode` | JSON，回傳 `payment_url` |
+
+### codeNode：計算 [#codenode計算]
+
+```javascript
+// 欄位名稱一律是 snake_case（price、is_active），實際的 key 可在「執行結果」面板確認
+const p = input.getProduct.response.body;
+const price = Number(p.price);
+const active = p.is_active !== false;
+const qty = Number(input.triggerNode.body.quantity);
+
+const ok = active && Number.isInteger(qty) && qty >= 1;
+const total = Math.round(price * qty);   // 綠界金額為整數（新台幣元）
+const tradeNo = "O" + Date.now();        // 訂單編號（綠界對長度與字元有限制）
+
+return { ok, total, tradeNo, qty, negQty: -qty };
+```
+
+### apiNode：綠界結帳 [#apinode綠界結帳]
+
+`POST /ecpay/checkout` 的主要欄位：
+
+| 欄位 | 值 |
+| --- | --- |
+| `merchant_trade_no` | `{{calc.result.tradeNo}}` |
+| `type` | `once` |
+| `payment_type` | 付款方式，依綠界規格（欄位值見 Swagger） |
+| `total_amount` | `{{calc.result.total}}` |
+| `item_name`、`trade_desc` | 商品名稱與交易描述 |
+| `return_url` | 選填：付款通知工作流的完整網址（`/api/workflow/ecpay-webhook`）。未填時，產生程式碼會自動帶入本專案該環境的網址 |
+| `client_back_url` | 付款完成後導回的前端頁面 |
+
+`responseNode` 回傳 `{{ecpayCheckout.response.body.payment_url}}`（`payment_url` 在回應的最外層，沒有 `data` 這一層；實際路徑可在執行結果面板確認）。
+
+### 為什麼這樣排 [#為什麼這樣排]
+
+- **`txBody` 內只放資料庫步驟**：取商品、檢查、扣庫存、建立訂單。任一步失敗整段回滾：庫存不足時 `adjust` 失敗，訂單不會被建立；訂單建立失敗，庫存也會還原。庫存不足時工作流回 `409` 與錯誤訊息，前端可讀取 `message` 顯示「庫存不足」。
+- **`afterTx` 開頭要再檢查一次 `ok`**：不可購買時 `txBody` 內沒有任何寫入就直接提交，之後 `afterTx` 仍會執行；不檢查的話，會在沒有訂單的情況下產生付款連結。
+- **綠界結帳放 `afterTx`**：交易已提交才呼叫外部服務，避免慢速的第三方呼叫佔住資料庫連線（見[資料流與交易](/docs/workflow/data-and-transactions)）。
+- 目前一張訂單一個商品：`txBody` 內不支援迴圈節點，所以這個範例是單品結帳。
+
+## 步驟 5：付款回呼工作流 [#步驟-5付款回呼工作流]
+
+綠界付款完成後會在背景通知你的伺服器。**這個工作流不需要自己建立**：在市集為 ECPay 開啟「接收 webhook 事件」時，平台會自動建立公開的付款通知工作流 `POST /api/workflow/ecpay-webhook`（系統權限、不需要 token），流程是「觸發 → `/ecpay/callback`（驗章、判斷是否付款成功）→ 以純文字回覆 `ack`（`1|OK`）」。產生程式碼時，這個網址會自動帶入結帳的 `return_url`（也會換成該環境的 API 網域），所以結帳工作流的 `return_url` 可以留空。
+
+你要做的是在這個工作流裡加上「更新訂單」：
+
+<Steps>
+<Step>
+
+### 判斷是否付款成功 [#判斷是否付款成功]
+
+在 `/ecpay/callback` 節點與「回覆綠界」節點之間加入 `conditionNode`：`{{ecpayCallback.response.body.paid}}` `is_true`。`if` 與 `else` 最後都要接回「回覆綠界」，這樣不論付款成功與否，綠界都會收到 `1|OK`。
+
+</Step>
+<Step>
+
+### 串接更新訂單 [#串接更新訂單]
+
+條件節點的每個出口**只會走第一條連線**，所以不要從 `if` 另外再拉一條線，而是把原本連到「回覆綠界」的線改接到第一個 `apiNode`，依序串成一條線，最後再接回「回覆綠界」：
+
+1. `GET /orders/by_merchant_trade_no/{merchant_trade_no}`，值填 `{{ecpayCallback.response.body.merchant_trade_no}}`（回傳的是陣列，取第一筆的 id）；
+2. `PATCH /orders/{id}`，`id` 填上一步取得的訂單 id，`status` 填 `paid`。
+
+</Step>
+<Step>
+
+### 保持公開設定 [#保持公開設定]
+
+自動建立的工作流已經是公開端點（不需要 token）與系統權限。請不要改成需要 token，綠界無法帶登入 token。
+
+</Step>
+</Steps>
+
+<Important title="公開回呼要靠驗章把關">
+  這個端點是公開的，所以只有 `/ecpay/callback` 驗章通過（`paid` 為 `true`）時才會更新訂單；驗章失敗的請求走 `else`，只回覆、不改資料。這個工作流使用系統權限、不檢查 `@oso`，所以**不要在裡面加入不需要的寫入步驟**。
+</Important>
+
+綠界在沒收到 `1|OK` 時會重送通知，更新訂單是冪等的（重複標為 `paid` 沒有副作用）。
+
+## 步驟 6：前端 [#步驟-6前端]
+
+前端可以用任何框架。最快的做法是請 AI 搭配 cga-mcp 做網站並部署（見[部署前端網站](/docs/deploy-frontend)）。核心的 API 呼叫如下：
+
+```javascript
+const API = "https://<你的 API 網域>";
+
+// 1. 商品列表（不用登入）
+const res = await fetch(`${API}/api/public/products?filter=is_active,eq,true`);
+const { data: products } = await res.json();
+
+// 2. 登入（需要 API Key）
+const login = await fetch(`${API}/api/auth/login`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-API-KEY": API_KEY },
+  body: JSON.stringify({ account, password }),
+});
+const { data: { access_token } } = await login.json();
+
+// 3. 結帳：執行工作流，取得付款連結並導向
+const buy = await fetch(`${API}/api/workflow/${CHECKOUT_WORKFLOW_ID}/execute`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: `Bearer ${access_token}` },
+  body: JSON.stringify({ product_id: 1, quantity: 2 }),
+});
+const result = await buy.json();
+window.location.href = API + result.payment_url; // payment_url 是相對連結
+```
+
+- `payment_url` 是 `/api/ecpay/pay?d=...` 這樣的相對連結，前端把買家導向它即可。
+- 呼叫的網域必須在專案 API 的 CORS 允許來源中：`*.pages.dev` 預設已允許；自訂網域綁定時會自動加入（見[部署前端網站](/docs/deploy-frontend)）。
+
+## 步驟 7：驗證 [#步驟-7驗證]
+
+| 檢查 | 預期 |
+| --- | --- |
+| 庫存 5，買 2 | 庫存變 3，`orders` 多一筆 `pending` |
+| 庫存 5，買 10 | 扣庫存失敗，工作流回 `409`（訊息為庫存不足），整段回滾：庫存仍是 5，**沒有**新訂單 |
+| 用綠界測試卡付款 | 綠界通知回呼 → 訂單變 `paid` |
+| 買家 A 查 `GET /api/orders` | 只看到自己的訂單 |
+| 買家直接 `POST /api/orders` | 被拒絕（`user` 沒有 `create` 權限） |
+| 買家直接 `PUT /api/products/1` | 被拒絕 |
+
+庫存驗證可以在 Data Manage 看 `products` 與 `orders`。
+
+## 步驟 8：上線 [#步驟-8上線]
+
+1. 在開發環境完整測過。
+2. 部署到正式環境：[正式環境部署計畫](/docs/schema-designer/save-and-checks)會先列出變更。
+3. 把工作流「儲存至線上環境」，並請 AI 把網站部署到 prod。
+4. 把 ECPay 的環境改為 `production` 並填入正式的特店資料。
+
+## 延伸與限制 [#延伸與限制]
+
+| 項目 | 說明 |
+| --- | --- |
+| 未付款的訂單 | 範例在結帳時就扣庫存，付款逾時的訂單需要處理：可以再建一個**有排程的工作流**，定時把逾時的 `pending` 訂單改為 `cancelled`，並用 `adjust` 把庫存補回去（見[排程](/docs/workflow)） |
+| 多商品購物車 | `txBody` 不支援迴圈；可把多筆明細改用批次端點，或拆成多張訂單 |
+| 電子發票 | 在 `checkout` 加上 `payment_invoice`（見[第三方整合](/docs/integrations)） |
+| 搭配 Redis | 流量大時用 `--redis`，`adjust` 會先經過 Redis 閘門，見[非同步與效能](/docs/async-performance) |
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="結帳回 409，訊息提到庫存不足？">
+
+這是預期行為：庫存不足時整段回滾。檢查 `products.stock` 與購買數量。
+
+</Accordion>
+<Accordion title="訂單一直是 pending？">
+
+回呼沒有成功。確認 `return_url` 指向公開的回呼端點、端點已建置完成、ECPay 的環境（`stage`／`production`）與特店資料正確，並檢查回呼工作流是否回了 `1|OK`。
+
+</Accordion>
+<Accordion title="code 節點取不到商品價格？">
+
+欄位名稱是 snake_case（例如 `price`、`is_active`）。先用「執行結果」面板確認實際的 key。
+
+</Accordion>
+<Accordion title="買家能看到別人的訂單？">
+
+確認 `orders` 的 `user` 規則帶有 `user_id eq actor.id` 條件，且該使用者沒有同時被指派 `admin`。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [原子操作與防超賣](/docs/atomic)
+- [工作流引擎](/docs/workflow)
+- [第三方服務整合](/docs/integrations)
+- [Showcase C：搶購活動](/docs/showcase/flash-sale)
+
+
+# 附錄：常見問題
+
+- URL: https://revetw.github.io/cga-docs/docs/showcase/faq
+- Summary: 使用 CGA 時最常踩到的地方、注意事項與下一步。
+- Product: CodeGenApps (CGA)
+
+## 設計與部署 [#設計與部署]
+
+<Accordions>
+<Accordion title="我改了 schema，為什麼 API 沒變？">
+
+儲存只是保存設計，還要**部署**才會套用到資料庫並重新產生 API。儲存後約需 20 秒計算差異，之後才能部署。見[儲存、檢查與部署](/docs/schema-designer/save-and-checks)。
+
+</Accordion>
+<Accordion title="為什麼存檔被擋下？">
+
+常見原因：缺少 `id`、`INTEGER`、自增的主鍵；用了不支援的型別（例如 `TIME`）；名稱不合法或表名以 `_test` 結尾。完整清單見[儲存、檢查與部署](/docs/schema-designer/save-and-checks)。
+
+</Accordion>
+<Accordion title="為什麼不能用複合主鍵或 UUID 主鍵？">
+
+Designer 儲存時要求每張表是單一 `id INTEGER` 主鍵。多對多請用有自己 `id` 的中介表。`UUID` 可當一般欄位。
+
+</Accordion>
+<Accordion title="dev 與 prod 是什麼關係？">
+
+兩個環境分開。先在 dev 部署與驗證，再部署到 prod；正式環境的部署計畫會列出變更並備份受影響的資料表。
+
+</Accordion>
+</Accordions>
+
+## 安全 [#安全]
+
+<Accordions>
+<Accordion title="沒有 @oso 的資料表任何人都能讀寫？">
+
+是。沒有 `@oso` 的表，全部端點公開在 `/api/public/` 下，不需登入。儲存時會有 `TABLE_PUBLIC` 警告。見[權限](/docs/annotations/permissions)。
+
+</Accordion>
+<Accordion title="API Key 要藏起來嗎？">
+
+不用。它是 public key，只用來擋「完全沒有身分」的請求。要保護的是使用者的 access／refresh token，以及**第三方服務的金鑰**（它們由伺服器持有，不要放前端）。
+
+</Accordion>
+<Accordion title="工作流會檢查 @oso 嗎？">
+
+看工作流的**權限模式**。新工作流預設是「呼叫者權限」，`apiNode` 以呼叫者的身分執行，會套用 `@oso` 與 `admin_only`；「系統權限」的工作流則直接呼叫服務層，不檢查 `@oso`，是有特權的程序，誰能呼叫它，就能做它裡面的事，所以端點要設為需要 token，並在流程內自行檢查。見[工作流的權限模型](/docs/workflow#工作流的權限模型)。
+
+</Accordion>
+<Accordion title="使用者能改自己的 is_active 嗎？">
+
+標了 `@type=admin_only` 就不行：非 admin 傳入的值會被靜默剝除。見[特殊欄位](/docs/annotations/column-types)。
+
+</Accordion>
+</Accordions>
+
+## 資料與檔案 [#資料與檔案]
+
+<Accordions>
+<Accordion title="金額要用什麼型別？">
+
+`NUMERIC`。不要用 `REAL`，避免精度誤差。
+
+</Accordion>
+<Accordion title="檔案要存在哪裡？">
+
+放 S3（File Storage 或 Presigned URL 端點），資料表只存網址（`TEXT`）。不要存 `BYTEA`。
+
+</Accordion>
+<Accordion title="SQL Console 為什麼在線上環境看不到？">
+
+線上環境是唯讀的。切回開發環境才會顯示，且需要 `admin` 角色。
+
+</Accordion>
+</Accordions>
+
+## 前端與網域 [#前端與網域]
+
+<Accordions>
+<Accordion title="前端呼叫 API 被 CORS 擋下？">
+
+`*.pages.dev` 預設已允許。為網站綁定自訂網域時會自動加入 CORS 允許來源。見[部署前端網站](/docs/deploy-frontend)。
+
+</Accordion>
+<Accordion title="前端程式更新後要重新部署嗎？">
+
+網站分 dev 與 prod 兩個環境，由 AI 透過 cga-mcp 各自部署。每次部署都有專屬網址，可以回滾到先前的版本。見[部署前端網站](/docs/deploy-frontend)。
+
+</Accordion>
+</Accordions>
+
+## 下一步 [#下一步]
+
+- 回到[總覽](/docs)，從頭走一遍學習地圖。
+- 想讓 AI 助理協助開發：見[給 AI 與工具的整合指引](/docs/ai-reference)。
+- 看看[運作原理](/docs/architecture)，了解 schema 如何變成 API。
+
+
+# Showcase C — 搶購活動
+
+- URL: https://revetw.github.io/cga-docs/docs/showcase/flash-sale
+- Summary: 50 個人同時搶 20 件商品：用 @type=atomic 防超賣，並用工作流交易示範「失敗整段回滾」。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本範例模擬一場限量 20 件的搶購，由 50 個人同時下單。預期的結果是剛好 20 人成功、30 人收到「已售完」的回應，庫存不會變成負數；此外每人限購一件，重複購買要被擋下，且庫存必須維持正確。範例會示範如何用原子增減防止超賣，並用工作流交易確保失敗時整個流程回滾。
+
+**用到的章節：** [特殊欄位 @type](/docs/annotations/column-types) · [原子操作](/docs/atomic) · [工作流交易](/docs/workflow/data-and-transactions) · [非同步與效能](/docs/async-performance)
+
+## 先決條件 [#先決條件]
+
+- 專案已部署，並有預設的認證資料表。
+
+## 步驟 1：設計資料表 [#步驟-1設計資料表]
+
+### `flash_items` [#flash_items]
+
+| 欄位 | 型別 | 設定 |
+| --- | --- | --- |
+| `id` | `INTEGER` | 主鍵、自動遞增 |
+| `name` | `VARCHAR(255)` | 不允許空值 |
+| `stock` | `INTEGER` | 不允許空值，預設 `0` |
+
+### `claims`（搶到的紀錄） [#claims搶到的紀錄]
+
+| 欄位 | 型別 | 設定 |
+| --- | --- | --- |
+| `id` | `INTEGER` | 主鍵、自動遞增 |
+| `user_id` | `INTEGER` | 不允許空值；連到 `users.id` |
+| `item_id` | `INTEGER` | 不允許空值；連到 `flash_items.id` |
+| `created_at` | `TIMESTAMPTZ` | 不允許空值，預設 `now()` |
+
+在 `claims` 建立**多欄位唯一約束** `(user_id, item_id)`，讓每人對每個商品只能搶一次。
+
+```sql
+COMMENT ON COLUMN flash_items.stock IS '剩餘數量 @type=atomic @type=admin_only';
+COMMENT ON TABLE flash_items IS '限量商品 @oso={"rules":[
+  {"actor":"admin","actions":["*"],"condition":null},
+  {"actor":"user","actions":["read"],"condition":null}
+]}';
+
+COMMENT ON COLUMN claims.user_id IS '搶購者 @type=auto_set_user_id';
+COMMENT ON COLUMN claims.created_at IS '時間 @type=auto_createdtime';
+COMMENT ON TABLE claims IS '搶購紀錄 @oso={"rules":[
+  {"actor":"admin","actions":["*"],"condition":null},
+  {"actor":"user","actions":["read"],
+    "condition":{"field":"user_id","operator":"eq","target":"actor.id"}}
+]}';
+```
+
+儲存並部署。新增一筆 `flash_items`：庫存 `20`（用 admin 在 Data Manage 新增）。
+
+## 步驟 2：先測原子扣庫存 [#步驟-2先測原子扣庫存]
+
+先不管工作流，用 admin token 直接併發呼叫 `adjust`，確認防超賣：
+
+```bash
+ADMIN=<admin 的 access_token>
+ITEM=1
+
+# 同時送出 50 個 -1
+seq 50 | xargs -P 50 -I{} curl -s -o /dev/null -w "%{http_code}\n" \
+  -X POST $API/api/flash_items/$ITEM/stock/adjust \
+  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
+  -d '{"delta": -1}' | sort | uniq -c
+```
+
+預期輸出：
+
+```text
+  20 200
+  30 409
+```
+
+最後 `GET /api/flash_items/1` 的 `stock` 是 `0`。**沒有超賣，也沒有負數**，因為 `adjust` 在資料庫以單條原子 SQL（`stock + delta >= 0`）執行，靠列級鎖序列化併發請求。
+
+<Note title="每次重測前先補貨">
+  用 `PUT` 把 `stock` 設回 `20`（admin 才能直接設定絕對值），或呼叫 `adjust` 補 `+20`。
+</Note>
+
+## 步驟 3：搶購工作流 [#步驟-3搶購工作流]
+
+讓一般使用者也能搶購，同時不開放他們直接修改庫存。新增工作流「搶購」，**需要 token**，**權限模式選「系統權限」**（預設的呼叫者權限會套用使用者自己的 `@oso`，使用者沒有 `flash_items` 的 `update` 權限，扣庫存會被拒絕），預設端點：
+
+<Mermaid
+  chart={`flowchart LR
+  T([triggerNode<br/>item_id]) --> TX[[transactionNode]]
+  TX -->|txBody| D[apiNode<br/>adjust 扣 1] --> C[apiNode<br/>建立 claims]
+  TX -->|afterTx| R([responseNode<br/>搶購成功])`}
+/>
+
+| 節點 | 設定 |
+| --- | --- |
+| `triggerNode` | 請求主體 `item_id`（整數） |
+| `transactionNode` | `txBody` → 扣庫存；`afterTx` → 回應 |
+| `apiNode` 扣庫存 | `POST /flash_items/{id}/stock/adjust`，`id` 填 `{{triggerNode.body.item_id}}`，`delta` 填 `-1` |
+| `apiNode` 建立紀錄 | `POST /claims`：`item_id` 填 `{{triggerNode.body.item_id}}`；`user_id` 由 JWT 自動帶入 |
+| `responseNode` | JSON：`{"result": "success"}` |
+
+<Note title="需要較新版本的專案程式">
+  系統權限的工作流呼叫 `adjust`，需要 2026-12-10 之後的腳手架才會正確扣減；較早的版本會把商品 id 當成要增減的數量。專案頁首出現「立即更新」提示時，請先更新。
+</Note>
+
+為什麼要用工作流而不是讓使用者直接打 `adjust`：`adjust` 的授權等同 `update`，要開放給一般使用者就得給 `flash_items` 的 `update` 權限，這樣他們也能改名稱等其他欄位。系統權限的工作流在伺服器內執行，不檢查資料表的 `@oso`，使用者只能做你設計好的這一件事。
+
+## 步驟 4：驗證交易 [#步驟-4驗證交易]
+
+用兩個帳號 `alice`、`bob` 登入取得 token（見[Showcase B](/docs/showcase/todo)），庫存先設為 `20`：
+
+```bash
+curl -s -X POST $API/api/workflow/$WF/execute \
+  -H "Authorization: Bearer $ALICE" -H "Content-Type: application/json" \
+  -d '{"item_id": 1}'
+```
+
+| 情境 | 預期 |
+| --- | --- |
+| Alice 第一次搶 | 成功；庫存 `19`；`claims` 多一筆 Alice 的紀錄 |
+| Alice **再搶一次** | 失敗（工作流回 `409`，訊息為唯一約束衝突）：`claims` 的 `(user_id, item_id)` 重複，**整段回滾**，庫存**仍是 `19`**（沒有被多扣） |
+| Bob 搶 | 成功；庫存 `18` |
+| 庫存 `0` 時任何人搶 | 扣庫存失敗（工作流回 `409`，訊息為庫存不足），整段回滾，不會建立 `claims` |
+| Alice 查 `GET /api/claims` | 只看到自己的紀錄 |
+| Alice 直接 `POST /api/flash_items/1/stock/adjust` | 被拒絕（沒有 `update` 權限） |
+
+<Important title="這就是交易的價值">
+  第二次搶購時，`adjust` 已經成功扣了一件，但接著建立 `claims` 失敗。如果沒有 `transactionNode`，庫存就會被白白多扣；有了交易，兩個步驟一起回滾，庫存與紀錄永遠一致。
+</Important>
+
+## 步驟 5：50 人併發 [#步驟-550-人併發]
+
+要用真實的使用者模擬，可以註冊 50 個帳號，每個帳號一個 token，併發呼叫工作流端點，預期：
+
+- 成功的請求數 = 庫存（20）；
+- 其餘因庫存不足失敗（工作流回 `409`）；
+- `claims` 剛好 20 筆，`stock` 為 `0`。
+
+## 進一步優化 [#進一步優化]
+
+| 需求 | 做法 |
+| --- | --- |
+| 擋掉大量「已售完」請求，不打到資料庫 | 以 `--redis` 重新產生 API：`adjust` 先經過 Redis Lua 閘門，庫存空的請求在 Redis 就被擋下；資料庫仍是最終準則（見[原子操作](/docs/atomic)） |
+| 流量尖峰 | 部署為 Lambda，自動擴展（見[非同步與效能](/docs/async-performance)） |
+| 搶購狀態即時顯示 | 用 WebSocket 的 `topic/broadcast` 把剩餘數量推給所有人（見[GraphQL 與 WebSocket](/docs/generated-api/graphql-and-websocket)） |
+
+<Important title="搶購不要使用非同步寫入">
+  `--queue-provider` 的非同步寫入會回 `202`，結果稍後才落庫，無法即時告訴使用者「搶到了沒」，也不適合庫存這類需要立即一致的寫入。見[非同步與效能](/docs/async-performance)。
+</Important>
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="沒有 20 成功、30 失敗，而是全部成功？">
+
+確認 `stock` 欄位標了 `@type=atomic`，並且是透過 `adjust` 端點扣，而不是用 `PUT` 設定絕對值。
+
+</Accordion>
+<Accordion title="重複搶購沒有被擋下？">
+
+確認 `claims` 有 `(user_id, item_id)` 的**多欄位唯一約束**，並已部署到資料庫。
+
+</Accordion>
+<Accordion title="工作流成功但庫存多扣？">
+
+確認「扣庫存」與「建立紀錄」兩個 `apiNode` 都接在 `transactionNode` 的 `txBody` 後面，而不是 `afterTx` 或交易之外。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [原子操作與防超賣](/docs/atomic)
+- [資料流與交易](/docs/workflow/data-and-transactions)
+- [Showcase A：小型電商](/docs/showcase/ecommerce)
+
+
+# Showcase 綜合實戰
+
+- URL: https://revetw.github.io/cga-docs/docs/showcase
+- Summary: 把前面的功能組合成完整的小 app：小型電商、多人待辦、搶購活動，每個範例標明用到哪幾章。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+前面的章節逐項介紹各項功能，這裡則把它們組合成三個可以依步驟完成的小專案，幫助你理解各功能如何協作。每個範例都包含資料表設計、註解與權限設定、需要呼叫的 API，以及如何驗證結果是否正確。建議先閱讀相關章節，再回來照著操作。
+
+| 範例 | 你會學到 | 用到的章節 |
+| --- | --- | --- |
+| [A. 小型電商](/docs/showcase/ecommerce)（旗艦） | 原子扣庫存、結帳交易、綠界金流、商品圖、前端 | [註解](/docs/annotations)、[原子操作](/docs/atomic)、[工作流](/docs/workflow)、[整合](/docs/integrations)、[檔案](/docs/file-storage)、[部署](/docs/deploy-frontend) |
+| [B. 多人待辦／記帳](/docs/showcase/todo) | owner-scoped：每個人只看得到自己的資料 | [註解與權限](/docs/annotations/permissions)、[認證](/docs/auth) |
+| [C. 搶購活動](/docs/showcase/flash-sale) | 高併發防超賣，以及「失敗整段回滾」 | [原子操作](/docs/atomic)、[工作流交易](/docs/workflow/data-and-transactions) |
+
+<Cards>
+  <Card title="A. 小型電商" href="/docs/showcase/ecommerce" description="原子 + 工作流 + 金流的完整買賣流程" />
+  <Card title="B. 多人待辦／記帳" href="/docs/showcase/todo" description="每人只看自己的資料" />
+  <Card title="C. 搶購活動" href="/docs/showcase/flash-sale" description="50 人搶 20 件，不超賣" />
+  <Card title="附錄：常見問題" href="/docs/showcase/faq" description="注意事項與下一步" />
+</Cards>
+
+## 開始前 [#開始前]
+
+三個範例都假設：
+
+- 你已有 CGA 帳號與一個專案，使用**開發環境**。
+- 專案使用預設的認證資料表（`users`、`roles`、`user_roles`）。
+- 你知道專案的 **API 網址**與 **API Key**（見[總覽](/docs)）。以下範例用 `$API` 代表 API 網址、`$API_KEY` 代表 API Key。
+
+<Important title="三個範例的共同模式">
+  1. 在 Schema 設計器 畫表、寫註解 → **儲存** → 等差異計算完成 → **部署**（見[儲存、檢查與部署](/docs/schema-designer/save-and-checks)）。
+  2. 到 Swagger 確認端點。
+  3. 用 `curl` 或前端呼叫並驗證。
+
+  每次修改 schema 或註解，都要再儲存並部署一次。
+</Important>
+
+
+# Showcase B — 多人待辦／記帳
+
+- URL: https://revetw.github.io/cga-docs/docs/showcase/todo
+- Summary: 用 @oso 的 owner-scoped 規則，讓每個使用者只看得到、改得到自己的資料，不寫任何權限程式碼。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+本範例實作一份多人共用的待辦清單：每位使用者只能看到與修改自己的待辦，管理員則可以查看全部。整個範例只用到註解與認證，沒有撰寫任何程式碼，適合作為第一個練習，用來理解「以資料表與註解定義後端規格」的做法。
+
+**用到的章節：** [設計資料表](/docs/schema-designer) · [特殊欄位 @type](/docs/annotations/column-types) · [權限 @oso](/docs/annotations/permissions) · [認證](/docs/auth)
+
+| 需求 | 做法 |
+| --- | --- |
+| 建立時自動記錄是誰的 | `user_id` 標 `@type=auto_set_user_id` |
+| 只能看、改自己的 | `@oso` 的 `user_id eq actor.id` 條件 |
+| 管理員看全部 | `admin` 規則，`condition` 為 `null` |
+| 不用登入就讀不到 | 有 `@oso` → 全部端點私有 |
+
+## 先決條件 [#先決條件]
+
+- 專案已有預設的 `users` 表。新註冊的使用者會自動獲得 `user` 角色。
+
+## 程序 [#程序]
+
+### 1. 建立資料表 [#1-建立資料表]
+
+在 Schema 設計器 新增 `todos`：
+
+| 欄位 | 型別 | 設定 |
+| --- | --- | --- |
+| `id` | `INTEGER` | 主鍵、自動遞增 |
+| `user_id` | `INTEGER` | 不允許空值 |
+| `title` | `VARCHAR(200)` | 不允許空值 |
+| `done` | `BOOLEAN` | 不允許空值，預設 `false` |
+| `due_date` | `DATE` | 可為空 |
+| `created_at` | `TIMESTAMPTZ` | 不允許空值，預設 `now()` |
+
+把 `todos.user_id` 的圓點拖到 `users.id` 建立關聯（刪除時選 `Cascade`，使用者刪除後待辦一起移除）。
+
+### 2. 寫入註解 [#2-寫入註解]
+
+欄位註解：
+
+```sql
+COMMENT ON COLUMN todos.user_id    IS '擁有者 @type=auto_set_user_id';
+COMMENT ON COLUMN todos.title      IS '標題 @validate="required,min=1,max=200"';
+COMMENT ON COLUMN todos.created_at IS '建立時間 @type=auto_createdtime';
+```
+
+資料表註解（權限）：
+
+```sql
+COMMENT ON TABLE todos IS '待辦 @oso={"rules":[
+  {"actor":"admin","actions":["*"],"condition":null},
+  {"actor":"user","actions":["create"],"condition":null},
+  {"actor":"user","actions":["read","update","delete"],
+    "condition":{"field":"user_id","operator":"eq","target":"actor.id"}}
+]}';
+```
+
+<Note title="為什麼 create 的規則沒有條件">
+  `create` 若寫在帶條件的規則裡，只有 `condition.field` 是 `auto_set_user_id` 欄位才會生效，所以這裡把 `create` 獨立成一條 `condition: null` 的規則，條件只加在讀、改、刪上。
+</Note>
+
+### 3. 儲存並部署 [#3-儲存並部署]
+
+儲存、等差異計算完成後部署。到 Swagger 應該會看到 `/api/todos` 的 CRUD 端點。`user_id` 不會出現在建立請求中。
+
+### 4. 註冊兩個使用者並登入 [#4-註冊兩個使用者並登入]
+
+```bash
+# 註冊（需要 API Key）
+for u in alice@example.com bob@example.com; do
+  curl -s -X POST $API/api/auth/register \
+    -H "X-API-KEY: $API_KEY" -H "Content-Type: application/json" \
+    -d "{\"account\":\"$u\",\"password\":\"password123\"}"
+done
+
+# 登入取得 token
+ALICE=$(curl -s -X POST $API/api/auth/login -H "X-API-KEY: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"alice@example.com","password":"password123"}' | jq -r .data.access_token)
+BOB=$(curl -s -X POST $API/api/auth/login -H "X-API-KEY: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"account":"bob@example.com","password":"password123"}' | jq -r .data.access_token)
+```
+
+### 5. 驗證隔離 [#5-驗證隔離]
+
+```bash
+# Alice 建立兩筆；不用傳 user_id
+curl -s -X POST $API/api/todos -H "Authorization: Bearer $ALICE" \
+  -H "Content-Type: application/json" -d '{"title":"買牛奶"}'
+curl -s -X POST $API/api/todos -H "Authorization: Bearer $ALICE" \
+  -H "Content-Type: application/json" -d '{"title":"寫文件"}'
+
+# Bob 建立一筆
+curl -s -X POST $API/api/todos -H "Authorization: Bearer $BOB" \
+  -H "Content-Type: application/json" -d '{"title":"跑步"}'
+
+# 各自列表：Alice 只會看到自己的 2 筆，Bob 只有 1 筆
+curl -s "$API/api/todos" -H "Authorization: Bearer $ALICE"
+curl -s "$API/api/todos" -H "Authorization: Bearer $BOB"
+```
+
+預期結果：
+
+| 動作 | 結果 |
+| --- | --- |
+| Alice 列表 | 只有 Alice 的 2 筆（系統自動加上 `WHERE user_id = Alice 的 id`） |
+| Bob 列表 | 只有 Bob 的 1 筆 |
+| Bob 讀取、修改或刪除 Alice 的某一筆（`/api/todos/{Alice 的 id}`） | 被拒絕（`403`） |
+| 不帶 token | `401` |
+| Alice 在建立時硬塞 `"user_id": 999` | 被忽略，記錄的仍是 Alice 的 id |
+
+## 延伸：記帳 [#延伸記帳]
+
+把 `todos` 換成 `expenses`，同樣的註解與權限就變成個人記帳：
+
+| 欄位 | 型別 | 說明 |
+| --- | --- | --- |
+| `amount` | `NUMERIC(12,2)` | 金額一律用 `NUMERIC` |
+| `category` | `VARCHAR(50)` | 分類 |
+| `spent_at` | `DATE` | 消費日 |
+
+用[列表查詢](/docs/generated-api/list-queries)的 `meta`、`groupBy` 做統計，例如各分類的總額：
+
+```text
+GET /api/expenses?groupBy=category&meta=sum(amount)
+```
+
+<Tip>
+  請用兩個帳號比對統計結果，確認各自只算到自己的資料。
+</Tip>
+
+## 在前端使用 [#在前端使用]
+
+登入後把 `access_token` 放進每個請求的 `Authorization: Bearer` 標頭。前端不需要（也不應該）傳 `user_id` 或自行過濾。AI 工具可以用 [MCP 工具](/docs/ai-reference)的 `api_endpoint_schema` 查詢每個端點的結構。
+
+## 疑難排解 [#疑難排解]
+
+<Accordions>
+<Accordion title="建立待辦回 403？">
+
+使用者角色可能不是 `user`（例如手動改過 `user_roles`），或 `@oso` 沒有 `user` 的 `create` 規則。檢查[角色與權限](/docs/auth/roles)。
+
+</Accordion>
+<Accordion title="每個人都看得到全部資料？">
+
+檢查 `user` 的 `read` 規則是否帶了 `condition`（而不是 `null`），以及該使用者是否同時被指派了 `admin`。
+
+</Accordion>
+<Accordion title="整張表不用登入就能讀？">
+
+表的註解沒有 `@oso` 時，全部端點公開。見[權限](/docs/annotations/permissions)。
+
+</Accordion>
+</Accordions>
+
+## 相關資源 [#相關資源]
+
+- [權限 @oso](/docs/annotations/permissions)
+- [角色與權限](/docs/auth/roles)
+- [Showcase C：搶購活動](/docs/showcase/flash-sale)
+
+
+# 資料流與交易
+
+- URL: https://revetw.github.io/cga-docs/docs/workflow/data-and-transactions
+- Summary: 工作流的變數插值語法、節點間的資料傳遞，以及用 transactionNode 做到「全部成功或全部回滾」。
+- Product: CodeGenApps (CGA)
+
+本頁說明工作流中節點之間如何傳遞資料，以及如何用 `transactionNode` 讓一組資料庫操作「全部成功或全部回滾」。
+
+## 資料流與變數 [#資料流與變數]
+
+節點的設定欄位可以用 `{{ }}` 插值語法引用上游節點的資料。
+
+| 語法 | 取得 |
+| --- | --- |
+| `{{triggerNode.body.x}}` | 觸發請求主體的欄位 |
+| `{{triggerNode.headers.X-API-KEY}}` | 觸發請求的標頭（不分大小寫） |
+| `{{節點ID.response.body.x}}` | 某個節點的回應主體 |
+| `{{節點ID.response.status}}` | `httpRequestNode` 的狀態碼 |
+| `{{節點ID.result.x}}` | `codeNode` 回傳物件的欄位 |
+| `{{loop.item}}`、`{{loop.item.欄位}}` | 迴圈目前的元素 |
+| `{{env.名稱}}` | 這個工作流自己的 `environment` 設定（不是專案環境變數） |
+
+- 可以從左側的 JSON 樹把欄位**拖曳**到輸入框，自動產生變數路徑，不必手打。
+- 表達式編輯器可以編輯較複雜的插值。
+- 傳入陣列或巢狀結構時，引擎會自動轉成 API 要求的型別。
+
+```text
+{{apiNode_1.response.body.data}}
+{{triggerNode.body.phoneNumber}}
+{{loop.item.id}}
+```
+
+資料在節點之間這樣流動，後面的節點用 `{{ }}` 引用前面節點的輸出：
+
+<Mermaid
+  chart={`flowchart LR
+  T["triggerNode<br/>body: {product_id, quantity}"] -->|"triggerNode.body.product_id"| A["apiNode getProduct<br/>response.body"]
+  A -->|"getProduct.response.body.price"| C["codeNode calc<br/>result: {total, tradeNo}"]
+  C -->|"calc.result.total"| O["apiNode createOrder"]
+  O --> R["responseNode"]`}
+/>
+
+## 原子交易（transactionNode） [#原子交易transactionnode]
+
+`transactionNode` 有兩個輸出把手：
+
+| 把手 | 說明 |
+| --- | --- |
+| `txBody` | 交易主體。這條分支裡的步驟屬於**同一個資料庫交易**：全部成功才 `commit`，任一步失敗就全部 `rollback` |
+| `afterTx` | 交易**提交之後**才執行的步驟（例如回應成功、通知） |
+
+### 運作方式 [#運作方式]
+
+1. 進入 `transactionNode` 時，引擎開啟一個真正的資料庫交易。
+2. `txBody` 內的 `apiNode` 會重用這個交易，所以它們對資料庫的寫入是 All or Nothing。
+3. `txBody` 順利跑完 → 提交，接著執行 `afterTx`。
+4. `txBody` 中任何一步失敗或發生 panic → 回滾，資料庫恢復原狀。
+
+<Note title="為什麼不是整個工作流都在一個交易裡">
+  只有 `transactionNode` 的 `txBody` 會開交易，其餘節點是一般的自動提交。這是刻意的：如果在交易中呼叫慢速的第三方 API（金流、寄信），會長時間佔住資料庫連線，造成連線池耗盡甚至死鎖。請把「要原子」的資料庫步驟放進 `txBody`，把外部呼叫放在 `afterTx` 或交易之外。
+</Note>
+
+### txBody 內可以放什麼 [#txbody-內可以放什麼]
+
+`txBody` 分支內只有這些節點會執行：`apiNode`、`conditionNode`、`switchNode`、`codeNode`。**`httpRequestNode` 不能放在交易內**（部署或執行時會報錯，因為外部呼叫無法跟著資料庫一起回滾）；`responseNode` 在交易內會被略過，**不會**結束流程；`forEachNode`、`paginatedLoopNode` 等其他節點都不支援（會回報「不支援的節點類型」）。條件類節點在交易內，每個出口只會沿著第一條連線走。若 `else` 出口沒有接任何節點，交易仍會正常提交，之後的 `afterTx` 照常執行。需要處理多筆明細時，請改用一次呼叫批次端點，或把迴圈放在交易之外。
+
+### 範例：結帳 [#範例結帳]
+
+```text
+trigger → transactionNode
+   ├─ txBody  : 取庫存 → 檢查 → 扣庫存(adjust) → 建立訂單
+   └─ afterTx : responseNode（回成功）
+```
+
+- 庫存不足，`adjust` 失敗，整段回滾，不會建立訂單（工作流回 `409` 與錯誤訊息）。
+- 訂單建立失敗，庫存也一併還原，不會「扣了庫存卻沒有訂單」。
+
+## 相關資源 [#相關資源]
+
+- [工作流引擎](/docs/workflow)
+- [節點參考](/docs/workflow/nodes)
+- [原子操作](/docs/atomic)
+
+
+# 工作流引擎
+
+- URL: https://revetw.github.io/cga-docs/docs/workflow
+- Summary: 以視覺化方式串接 API 成業務流程：觸發方式、端點與排程、驗證規則，以及能與不能做的事。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+當一項業務需要連續執行多個步驟，例如先檢查庫存、再扣庫存、最後建立訂單，單靠資料表自動產生的 CRUD 端點就不夠用。工作流引擎讓你把 API 呼叫、條件判斷、迴圈與程式碼組合成一個流程，並以單一端點觸發。它的定位類似內建在後端的 n8n。本章說明工作流的結構、觸發方式、權限模型與常見的設計注意事項。
+
+| 特色 | 說明 |
+| --- | --- |
+| 以畫布設計 | 在畫布上放置節點、連線並設定變數，不需要撰寫程式碼 |
+| 修改後即時生效 | 流程定義存放在雲端、執行時才讀取，修改後不需要重新部署 |
+| 沿用專案的資料規則 | `@validate` 驗證、`@type=encode`、`@type=auto_set_user_id` 等註解照常生效；`@oso` 是否檢查取決於權限模式（呼叫者權限會檢查、系統權限不會），見下方「工作流的權限模型」 |
+| 可原子交易 | `transactionNode` 讓一組步驟全部成功才提交 |
+
+<Note title="延伸閱讀">
+  - [節點參考](/docs/workflow/nodes)：每種節點的用途與設定方式。
+  - [資料流與交易](/docs/workflow/data-and-transactions)：變數語法與 `transactionNode` 的使用。
+</Note>
+
+## 運作方式 [#運作方式]
+
+工作流本質上是一份有向圖的 JSON，內容包含節點（`nodes`）、連線（`edges`）與各節點的設定（`nodeConfigs`）。
+
+- 定義存放在雲端，開發環境與正式環境各自保存一份。
+- 每次執行時，服務會依 `workflow_id` 即時讀取定義，並依連線順序執行。所以新增或修改工作流不需要重新部署後端；唯一的例外是自訂端點，詳見下方「自訂端點」。
+
+<Mermaid
+  chart={`flowchart LR
+  T([HTTP 觸發]) --> G[依有向圖走節點]
+  G --> N1[apiNode / 條件 / 迴圈 / code]
+  N1 --> TX[[transactionNode<br/>原子交易]]
+  TX --> RESP([responseNode<br/>自訂回應])`}
+/>
+
+## 觸發方式 [#觸發方式]
+
+### 預設端點 [#預設端點]
+
+```text
+POST /api/workflow/{workflow_id}/execute
+```
+
+- 需要有效的 JWT（`Authorization: Bearer <token>`）。
+- 請求的 `headers` 與 `body` 會注入 `triggerNode`，供後續節點用 `{{triggerNode.body.x}}` 取用。
+- 即使沒有 body，也用 `POST`，可以送 `{}`。
+
+```bash
+curl -X POST http://localhost:8080/api/workflow/user-posts-flow/execute \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+### 自訂端點 [#自訂端點]
+
+建立工作流時可以指定自己的 HTTP 方法與路徑：
+
+| 設定 | 說明 |
+| --- | --- |
+| 方法 | `GET`、`POST`、`PUT`、`PATCH` 或 `DELETE` |
+| 路徑 | 固定以 `/workflow/` 為前綴，可按「檢查」確認路徑沒被佔用 |
+| 需要 token | 勾選後需要 JWT；不勾選則為**公開端點**，免登入即可呼叫 |
+
+<Important title="自訂端點需要重新建置">
+  自訂端點是在產生程式碼時註冊路由的，所以建立這種工作流後，系統會觸發一次 API 重新建置。只用預設的 `/api/workflow/{id}/execute` 的工作流不需要。
+</Important>
+
+<Important title="公開端點的風險">
+  關閉「需要 token」的工作流，任何人都能呼叫。如果這個工作流沒有設定端點與排程，系統**要求必須開啟 token 驗證**。金流回呼這類必須公開的端點，請在流程內自行驗證來源。
+</Important>
+
+### 排程 [#排程]
+
+建立工作流時可設定 Cron 排程（每分鐘、每小時、每天，或自訂 Cron 表達式）：
+
+- 排程由雲端排程服務執行，到點時呼叫該工作流的端點（預設端點或你的自訂端點）。
+- 排程呼叫會帶專案的 API Key 與一個管理者身分、**綁定這個工作流**的 token，所以工作流內部以 admin 權限執行，且這個 token 不能拿去執行其他工作流。
+- 刪除工作流時，對應的排程會一併移除。
+
+## 執行結果與錯誤 [#執行結果與錯誤]
+
+| 情況 | 回應 |
+| --- | --- |
+| 有 `responseNode` | 依它設定的狀態碼與主體原樣回傳（JSON，或純文字） |
+| 沒有 `responseNode` | 回傳標準格式 `{code, message, data}`，`data` 為完整的執行內容 |
+| 任一節點執行失敗 | 一般回 **`500`**，`message` 為錯誤內容；若在 `transactionNode` 內，整段已回滾。例外：呼叫者權限被拒、或呼叫第三方連接器回可修正的 `4xx` 時，回同樣的狀態碼；系統權限查無資料回 `404` |
+| 資料庫約束錯誤 | 外鍵找不到的紀錄回 `422`；唯一值衝突與 `adjust` 庫存不足回 `409`（與直接呼叫 API 相同）；其餘仍是 `500`，訊息中說明原因 |
+
+<Note title="與直接呼叫 API 的差別">
+  直接呼叫 `adjust` 端點，庫存不足回 `409`；在工作流裡呼叫它，現在也是 `409`（較早版本的腳手架會變成工作流整體的 `500`，專案頁首出現「立即更新」提示時請更新）。前端可以用狀態碼 `409` 判斷「庫存不足或重複」，再讀回應的 `message` 看原因；也可以在流程內用 `conditionNode` 先檢查並以 `responseNode` 回傳自訂的狀態碼。
+</Note>
+
+工作流端點也接受 `application/x-www-form-urlencoded` 與 `multipart/form-data`（綠界的背景通知就是 form），欄位會放進 `{{triggerNode.body.x}}`。
+
+執行失敗的工作流會被記錄，可以在 Dashboard 的「工作流程失敗」分頁查看（只記錄失敗，見[監控與紀錄](/docs/project-management/monitoring)）。
+
+## 工作流的權限模型 [#工作流的權限模型]
+
+每個工作流有一個權限模式，決定 `apiNode` 以誰的身分呼叫專案 API。只有專案的 owner 與 admin 能在後台切換；新建立的工作流預設是「呼叫者權限」。
+
+| 模式 | `apiNode` 的身分 | 資料表權限 |
+| --- | --- | --- |
+| **呼叫者權限**（`caller`，新工作流預設） | 呼叫這個工作流的人，經由與直接呼叫該 API 相同的路由執行 | 套用與直接呼叫相同的 `@oso`、`@type=admin_only`、資料列過濾與公開方法規則；被拒時，工作流回同樣的 `4xx` |
+| **系統權限**（`system`；沒有設定模式的舊工作流程也是） | 伺服器本身，直接呼叫服務層 | **不檢查** `@oso`，也不會自動加上 owner-scoped 的 `WHERE`，`admin_only` 剝除同樣不會發生 |
+
+<Important title="系統權限是有特權的伺服器端程序">
+  系統權限的工作流可以做它裡面的所有事，**誰能呼叫這個工作流，就能做同樣的事**。它適合「使用者不能直接改、但可以經由流程改」的情境，例如扣點：使用者不能直接修改點數，但可以呼叫一個先檢查餘額再扣點的工作流。需要這種特權時才選系統權限，並在流程內自己做必要的檢查。
+</Important>
+
+| 兩種模式都仍然生效 |
+| --- |
+| 呼叫工作流端點本身的認證（預設端點需要 JWT；自訂端點取決於「需要 token」） |
+| `@validate` 等 DTO 驗證 |
+| `@type=encode`（加密）、`@type=auto_set_user_id`（從 JWT 帶入呼叫者 id）、自動時間戳 |
+| 資料庫的約束（外鍵、唯一值、`NOT NULL`） |
+
+設計工作流時：
+
+- 把工作流端點設為需要 token，除非它真的要公開（例如金流或 LINE／Telegram 的 webhook）。
+- 預設用「呼叫者權限」；只有真的需要特權時才改成系統權限。
+- 系統權限下，需要「只有某角色能做」或「只能動自己的資料」時，要在流程內自己檢查（用 `conditionNode` 比對輸入與資料），不要假設 `@oso` 會擋。
+- 公開的工作流不要接會修改敏感資料的步驟，或在最前面先驗證來源。
+
+## Webhook 來源驗證 [#webhook-來源驗證]
+
+接收 LINE 或 Telegram 的 webhook 時，可以在 `triggerNode` 設定來源驗證，驗證通過才會執行後續節點：
+
+| 來源 | 檢查 |
+| --- | --- |
+| LINE | `X-Line-Signature`（對原始請求內容做 HMAC-SHA256） |
+| Telegram | `X-Telegram-Bot-Api-Secret-Token` |
+| Stripe | `Stripe-Signature`（HMAC-SHA256，並檢查時間在 5 分鐘內） |
+| SendGrid | Event Webhook 的簽章（`X-Twilio-Email-Event-Webhook-Signature` 與時間戳） |
+| Twilio | `X-Twilio-Signature`（以 Auth Token 對完整網址與表單參數簽章） |
+
+- 驗證用的密鑰存在該環境的連接器設定（LINE／Telegram／Stripe／SendGrid 的 `webhook_secret`；Twilio 則用它的 Auth Token），開發與線上環境各自設定，不寫進工作流。
+- 驗證失敗、不認得的來源或找不到密鑰，一律回 `401`（只回固定訊息）。
+- 在市集設定 ECPay 付款通知時，會自動建立可直接使用的工作流（驗章並回覆綠界 `1|OK`），見[第三方服務整合](/docs/integrations)。
+
+## 限定可以呼叫的角色 [#限定可以呼叫的角色]
+
+每個工作流可以限定哪些角色能呼叫（`allowed_roles`）：
+
+- 沒有勾選任何角色＝所有登入的會員都能呼叫；只勾「只限 admin」就只有 `admin` 能呼叫。`admin` 一律可以呼叫。
+- 沒有被勾選的角色呼叫時，回 `403`。改了**立即生效**，不需要重新部署。
+- 排程（綁定這個工作流的排程 token）不受限制；在畫布「試跑」時，以執行身分檢查。
+- 公開端點（不需登入）本來就是任何人都能呼叫；系統權限的工作流建議只開放給需要的角色。
+
+在後台的工作流列表按「限定角色」設定。
+
+## 取得呼叫者身分 [#取得呼叫者身分]
+
+呼叫者的身分可以在流程裡用 `{{triggerNode.user.id}}` 與 `{{triggerNode.user.roles}}` 取得。這個值取自已驗證的 token，**不能從請求內容偽造**，所以在系統權限的工作流裡要判斷「是不是本人」時，請用它，不要用請求內容傳來的使用者 id。
+
+## 修改設定、複製到線上與版本檢查 [#修改設定複製到線上與版本檢查]
+
+- 工作流建立後，可以修改**名稱（說明）、自訂端點、排程、是否公開**（後台與 MCP 的規則相同）。
+- 「複製到正式環境」（檢視者不能做）會把流程內容、說明、**自訂端點、排程、是否需要登入與權限模式**一起複製過去，執行前會先列出會複製的內容讓你確認。如果你在開發環境移除了端點或排程，再複製一次，正式環境的端點與排程也會一併移除。自訂端點有變動時會重新建置正式環境的 API。正式環境缺少連接器設定時，複製前會先提醒你。
+- 更新工作流時會做版本檢查：如果你編輯的版本不是伺服器上最新的（別處已經改過），會被擋下，避免覆蓋別人的修改；請重新載入後再改。
+- 排程使用的 token 只能執行**它綁定的那一個**工作流程。
+- 在畫布上可以試跑（除錯執行）草稿，不必先存檔，並可模擬觸發的 headers／body／query；但**寫入是真實的**。
+
+## 驗證規則 [#驗證規則]
+
+存檔或部署前，編輯器會檢查工作流是否合理：
+
+| 規則 | 說明 |
+| --- | --- |
+| 單一觸發器 | 必須且只能有一個 `triggerNode` |
+| 無循環依賴 | 不能有環，避免無限迴圈 |
+| 所有節點可達 | 所有節點都必須能從觸發器走到 |
+| 回應節點可達 | 若有 `responseNode`，至少要有一條路徑能到達它 |
+| 迴圈體要連接 | `forEachNode`、`paginatedLoopNode` 的迴圈體必須連到後續節點；分頁迴圈的迴圈體必須連到 API 節點 |
+| API 節點已設定 | 每個 `apiNode` 都要設定好 |
+
+## 能力邊界 [#能力邊界]
+
+<Important title="先看清楚能與不能">
+  - 觸發：以 HTTP 為主，另可用 Cron 排程。目前沒有「資料表異動時觸發」之類的事件觸發。
+  - 節點：只有[節點參考](/docs/workflow/nodes)列出的類型；目前沒有專門的重試或錯誤處理節點。
+  - 非同步寫入、佇列、快取屬於平台層，見[非同步與效能](/docs/async-performance)。
+</Important>
+
+## 方案限制 [#方案限制]
+
+每個專案可建立的工作流數量依方案而定（以產品「方案」頁為準）：
+
+| 方案 | 工作流上限 |
+| --- | --- |
+| Free | 2 |
+| Hobby | 2 |
+| Pro | 10 |
+| Business | 不限 |
+
+## 程序 [#程序]
+
+<Steps>
+<Step>
+
+### 建立工作流 [#建立工作流]
+
+在側邊欄選「Workflow」，新增並填寫描述；視需要設定自訂端點與排程。
+
+</Step>
+<Step>
+
+### 拖曳節點 [#拖曳節點]
+
+從左側把節點拖到畫布，第一個一定是 `triggerNode`。
+
+</Step>
+<Step>
+
+### 連線 [#連線]
+
+把節點的輸出把手連到下一個節點；`transactionNode` 有 `txBody` 與 `afterTx` 兩個把手。
+
+</Step>
+<Step>
+
+### 設定變數 [#設定變數]
+
+在節點設定中引用上游資料，見[資料流與交易](/docs/workflow/data-and-transactions)。
+
+</Step>
+<Step>
+
+### 測試與儲存 [#測試與儲存]
+
+試跑確認結果後儲存。預設端點立即可用。
+
+</Step>
+</Steps>
+
+一個典型的工作流由這些節點與把手（handle）組成：
+
+<Mermaid
+  chart={`flowchart LR
+  T([triggerNode]) --> C{conditionNode}
+  C -->|if| A[apiNode]
+  C -->|else| X[responseNode<br/>回傳錯誤]
+  A --> L[forEachNode]
+  L -->|loopBody| B[apiNode]
+  L -->|afterLoop| R([responseNode])`}
+/>
+
+- 條件節點有 `if`／`else` 兩個輸出把手；迴圈節點有 `loopBody`（迴圈體）與 `afterLoop`（全部迭代後）；交易節點有 `txBody` 與 `afterTx`。
+- 節點的輸出把手統一叫 `output`。
+
+## 範例：結帳流程 [#範例結帳流程]
+
+```text
+trigger → transactionNode
+   ├─ txBody  : 取庫存 → 檢查 → 扣庫存(adjust) → 建立訂單
+   └─ afterTx : responseNode（回成功）
+中途任一步失敗 → 整段 rollback（不會只扣庫存卻沒訂單）
+```
+
+完整做法見[Showcase：小型電商](/docs/showcase/ecommerce)。
+
+## 相關資源 [#相關資源]
+
+- [節點參考](/docs/workflow/nodes)
+- [資料流與交易](/docs/workflow/data-and-transactions)
+- [原子操作](/docs/atomic)
+- [第三方服務整合](/docs/integrations)
+
+
+# 節點參考
+
+- URL: https://revetw.github.io/cga-docs/docs/workflow/nodes
+- Summary: 工作流可用的 10 種節點：觸發、API、外部請求、條件、分支、迴圈、程式碼、交易與回應。
+- Product: CodeGenApps (CGA)
+
+## 概觀 [#概觀]
+
+工作流由不同類型的節點組成，每種節點負責一項工作，例如接收請求、呼叫 API、判斷條件或回傳結果。本頁依序說明各節點的用途與設定。
+
+| 節點 | 用途 |
+| --- | --- |
+| `triggerNode` | 入口，注入請求的 `headers` 與 `body` |
+| `apiNode` | 呼叫**專案自己的 API**（核心積木） |
+| `httpRequestNode` | 呼叫外部 API |
+| `conditionNode` | if / else 判斷 |
+| `switchNode` | 多路分支 |
+| `forEachNode` | 遍歷陣列 |
+| `paginatedLoopNode` | 自動翻頁的迴圈 |
+| `codeNode` | 以 JavaScript 加工資料 |
+| `transactionNode` | 原子交易 |
+| `responseNode` | 自訂回應 |
+
+## triggerNode [#triggernode]
+
+工作流的入口，每個工作流**必須且只能有一個**。呼叫端送來的資料會放進兩個位置：
+
+| 路徑 | 內容 |
+| --- | --- |
+| `{{triggerNode.headers.X}}` | 請求標頭（名稱不分大小寫，例如 `X-API-KEY` 會被正確解析） |
+| `{{triggerNode.body.x}}` | 請求主體 |
+| `{{triggerNode.query.x}}` | 網址查詢參數（單一值為字串，多個值為陣列） |
+
+標頭中的 CGA 平台登入 cookie 會被移除，不會傳進工作流。
+
+## apiNode [#apinode]
+
+呼叫專案自己的 API，例如 `GET /api/products`、`POST /api/orders`。`@validate` 驗證與 `@type=encode`、`@type=auto_set_user_id`、自動時間戳照常生效；是否檢查 `@oso` 取決於工作流的**權限模式**（呼叫者權限會檢查，系統權限不會），見[工作流的權限模型](/docs/workflow#工作流的權限模型)。
+
+- 回應放在 `{{節點.response.body}}`。第三方服務端點的回應會被「去雙重包裝」，直接成為 `response.body`。
+- 可以在[交易](/docs/workflow/data-and-transactions)的 `txBody` 內使用，與其他節點同屬一個資料庫交易。
+- `PATCH` 這類欄位不固定的請求，主體以 **JSON 物件**輸入，也可以整段傳入 JSON。
+- 路徑參數也可用資料表的唯一索引端點，例如 `GET /points/by_owner_id/{owner_id}`。
+- `apiNode` 之後的節點，用 `{{節點ID.response.body…}}` 取得結果（節點 ID 是節點的 ID，例如 `apiNode_1`，不是畫布上顯示的名稱）；`codeNode` 的輸出則在 `{{節點ID.result…}}`。
+
+## httpRequestNode [#httprequestnode]
+
+呼叫外部 API。狀態碼放在 **`status`**（不是 `statusCode`）：`{{httpRequestNode-1.response.status}}`。
+
+<Important title="SSRF 防護">
+  伺服器端發出請求時，會阻擋連到非公開位址：loopback、私有網段、link-local（包含雲端 metadata `169.254.169.254`）、ULA、未指定位址與 CGNAT（`100.64.0.0/10`）。檢查在連線時（DNS 解析之後）進行，也涵蓋每一次重新導向，可防禦 DNS rebinding。正常的對外公網請求不受影響。
+</Important>
+
+## conditionNode [#conditionnode]
+
+if / else 判斷，可組合多個條件，用 **AND** 或 **OR** 連接。支援 16 種運算子：
+
+| 類型 | 運算子 |
+| --- | --- |
+| 比較 | `equals`、`not_equals`、`greater_than`、`greater_than_or_equals`、`less_than`、`less_than_or_equals` |
+| 字串 | `contains`、`not_contains`、`starts_with`、`ends_with` |
+| 存在 | `is_defined`、`is_undefined`、`is_null`、`is_not_null` |
+| 布林 | `is_true`、`is_false` |
+
+存在與布林類運算子不需要右側的值。數值會以數字比較，其餘以字串比較。
+
+## switchNode [#switchnode]
+
+多路分支：依輸入值與各個 `Case` 比對（**不分大小寫**），走到符合的分支；沒有符合時走 `default`。
+
+## forEachNode [#foreachnode]
+
+遍歷陣列，對每個元素執行「迴圈體」。
+
+- 迴圈體內用 `{{loop.item}}` 或 `{{loop.item.欄位}}` 取得目前元素。
+- 全部迭代成功後，沿 **`afterLoop`** 把手往下走，並把累積的結果陣列交給下游。
+
+## paginatedLoopNode [#paginatedloopnode]
+
+自動翻頁：反覆呼叫一個分頁 API 直到沒有資料，「邊取邊處理」。
+
+- 迴圈體必須連到一個 **API 節點**。
+- 同樣沿 `afterLoop` 把手往下走，輸出累積的結果陣列。
+
+## codeNode [#codenode]
+
+<Note title="執行時間上限">
+  `codeNode` 最多執行 10 秒，超過會被中斷並視為失敗。
+</Note>
+
+用 JavaScript 做資料轉換、產生動態參數或複雜判斷，例如產生隨機驗證碼。
+
+```javascript
+// 讀取上游資料
+const phone = input.triggerNode.body.phoneNumber;
+const code = Math.floor(100000 + Math.random() * 900000);
+console.log("generated", code);
+
+// 必須 return 可序列化為 JSON 的物件，作為此節點的輸出
+return { phone, code };
+```
+
+| 項目 | 說明 |
+| --- | --- |
+| 執行環境 | 後端使用 `goja` 引擎，執行純 ECMAScript（ES5／ES6） |
+| 資料來源 | 全域的 `input` 物件，包含所有上游節點的結果，例如 `input.triggerNode.body.x`、`input.apiNode_1.response.body.data`；另有全域 `env`（這個工作流自己的 `environment` 設定） |
+| 日誌 | `console.log()` 輸出到後端主控台，方便除錯 |
+| 回傳值 | 必須 `return` 一個可序列化為 JSON 的物件 |
+
+<Important title="不支援的語法">
+  不能使用 `async`／`await`、`import`、`export`、`require()`，也沒有瀏覽器 API（`window`、`fetch`）與 Node.js API（`fs`）。
+</Important>
+
+<Tip title="AI 輔助">
+  編輯器內可以用一句話描述需求，由 AI 產生 JavaScript。「試跑」在瀏覽器端立即執行並顯示回傳值與 `console.log` 輸出；實際執行時才在後端執行。
+</Tip>
+
+## transactionNode [#transactionnode]
+
+讓一組步驟成為**單一資料庫交易**：全部成功才提交，任一步失敗就全部回滾。見[資料流與交易](/docs/workflow/data-and-transactions)。
+
+## responseNode [#responsenode]
+
+自訂 API 的回應。
+
+| 設定 | 說明 |
+| --- | --- |
+| Status Code | 回應狀態碼，可用變數 |
+| Headers | 自訂標頭 |
+| Body | JSON，或**純文字** |
+
+回應純文字很重要：例如綠界（ECPay）的背景通知，必須回覆原字串 `1|OK`。見[第三方服務整合](/docs/integrations)。
+
+## 相關資源 [#相關資源]
+
+- [工作流引擎](/docs/workflow)
+- [資料流與交易](/docs/workflow/data-and-transactions)

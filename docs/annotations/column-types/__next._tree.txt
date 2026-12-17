@@ -1,0 +1,11 @@
+:HL["/cga-docs/_next/static/media/22a5144ee8d83bca-s.p.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
+:HL["/cga-docs/_next/static/media/7d4881bb7e1bf84d-s.p.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
+:HL["/cga-docs/_next/static/media/8e19026ebf98faa4-s.p.woff2","font",{"crossOrigin":"","type":"font/woff2"}]
+:HL["/cga-docs/_next/static/css/3d6c69fcb77f2396.css","style"]
+:HL["/cga-docs/_next/static/css/440d7c1506d5a406.css","style"]
+:HL["/cga-docs/_next/static/css/2f6e213966e5f91c.css","style"]
+4:[["children",{"s":"__PAGE__","h":160}]]
+3:[["children",{"s":{"n":"slug","t":"oc","k":"annotations/column-types","s":[]},"h":64,"c":"$Q4"}]]
+2:[["children",{"s":"docs","h":32,"c":"$Q3"}]]
+1:[["children",{"s":"(zh)","h":112,"c":"$Q2"}]]
+0:{"b":"vFZ6drFjLkuXzjMg992WT","t":{"t":{"s":"","h":80,"c":"$Q1"}}}
